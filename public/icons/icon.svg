@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" fill="#F5F3EE"/>
+  <rect x="32" y="32" width="448" height="448" fill="#FFFFFF" stroke="#1A1917" stroke-width="18"/>
+  <rect x="64" y="64" width="384" height="88" fill="#D9381E" stroke="#1A1917" stroke-width="14"/>
+  <text x="256" y="126" text-anchor="middle" font-family="monospace" font-weight="700" font-size="48" fill="#FFFFFF">LB OS</text>
+  <rect x="64" y="196" width="176" height="220" fill="#EDEAE2" stroke="#1A1917" stroke-width="14"/>
+  <rect x="272" y="196" width="176" height="100" fill="#1C6E42" stroke="#1A1917" stroke-width="14"/>
+  <rect x="272" y="316" width="176" height="100" fill="#141413" stroke="#1A1917" stroke-width="14"/>
+</svg>

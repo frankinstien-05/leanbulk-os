@@ -1,0 +1,2951 @@
+'use client';
+
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  computeAthleteTier,
+  computeDailyCheckinScore,
+  evaluateMilestoneStatus,
+  type AthleteTier,
+} from '@/lib/scoring';
+import {
+  enqueueMutation,
+  flushMutationQueue,
+  getQueuedCount,
+  loadLocalSnapshot,
+  saveLocalSnapshot,
+} from '@/lib/offline-queue';
+import {
+  DEFAULT_NOTIFICATION_CADENCE,
+  createDefaultSnapshot,
+  getTodayIsoDate,
+  type AppSnapshot,
+} from '@/lib/seed/default-snapshot';
+import { syncExistingPushPermission } from '@/lib/push-client';
+import {
+  normalizeVoicePreset,
+  playBase64Audio,
+  speakWithPreset,
+} from '@/lib/gemini/voice-presets';
+import {
+  playHabitCheckSound,
+  playLevelUpFanfare,
+  playSRankStampSound,
+} from '@/lib/sound-haptics';
+import {
+  computeAdaptiveTdeeAndRollingFuel,
+  evaluateFatigueAndDeload,
+  getExerciseSwaps,
+  suggestRestSeconds,
+} from '@/lib/intelligence';
+import {
+  resolveOverloadIncrementKg,
+  roundTo,
+} from '@/lib/units';
+import { resolveEffectiveThemeMode } from '@/lib/theme-tokens';
+import { regenerateAthletePlan } from '@/lib/plan-regeneration';
+import { buildSessionPrepAndCooldown, inferExerciseQuality, orderExercisesByQuality } from '@/lib/training-engine';
+import type {
+  AiAuditLogEntry,
+  AiChatMessage,
+  AthleteBiometrics,
+  BudgetItem,
+  BudgetSettings,
+  ExtraFoodItem,
+  Habit,
+  MealScheduleBlock,
+  PartnerPulse,
+  ProgressSnapshot,
+  ProposedCoachAction,
+  RecentWorkoutSet,
+  UserPreferences,
+  WorkoutDay,
+  WorkoutExercise,
+} from '@/lib/types';
+
+interface CelebrationState {
+  sRankTriggerCount: number;
+  levelUpModalOpen: boolean;
+  levelUpTier: AthleteTier;
+  floatingXpByHabit: Record<string, Array<{ id: string; xp: number }>>;
+}
+
+interface ChatAttachedImageInput {
+  mimeType: 'image/webp' | 'image/jpeg' | 'image/png';
+  dataBase64: string;
+  dataUrl: string;
+  name: string;
+  sizeKb: number;
+}
+
+interface AutoRegenNotice {
+  id: string;
+  summary: string;
+  bullets: string[];
+  auditId?: string;
+  applied: boolean;
+  clampWarnings: string[];
+  budgetShortfall?: {
+    shortfallAmount: number;
+    minFeasibleMonthlyBudget: number;
+    explanation: string;
+  };
+}
+
+interface AppDataContextValue {
+  snapshot: AppSnapshot;
+  loading: boolean;
+  syncError: { category: 'auth' | 'permission' | 'network' | 'bootstrap'; message: string } | null;
+  retryBootstrap: () => Promise<void>;
+  refreshBootstrap: () => Promise<void>;
+  tourOpen: boolean;
+  completeTour: () => Promise<void>;
+  replayTour: () => void;
+  offlineQueueCount: number;
+  isOnline: boolean;
+  coachOpen: boolean;
+  setCoachOpen: (open: boolean) => void;
+  foodModalOpen: boolean;
+  setFoodModalOpen: (open: boolean) => void;
+  celebrations: CelebrationState;
+  closeLevelUpModal: () => void;
+  openLevelUpPreview: () => void;
+  // Computed telemetry
+  todayScore: ReturnType<typeof computeDailyCheckinScore>;
+  totalCumulativeXp: number;
+  athleteTier: ReturnType<typeof computeAthleteTier>;
+  todayNutrition: {
+    plannedKcal: number;
+    plannedProteinG: number;
+    extraKcal: number;
+    extraProteinG: number;
+    totalKcal: number;
+    totalProteinG: number;
+    calorieTarget: number;
+    proteinTargetG: number;
+  };
+  budgetTotals: {
+    foodExtrasTotal: number;
+    gymFee: number;
+    totalMonthly: number;
+    hardMax: number;
+    bufferLeft: number;
+    utilizationPct: number;
+  };
+  // Actions
+  toggleHabit: (habitId: string) => Promise<void>;
+  addWater: (deltaMl: number) => Promise<void>;
+  setEnergyRating: (rating: number) => Promise<void>;
+  setDailyNote: (note: string) => Promise<void>;
+  upsertHabit: (habit: Partial<Habit> & { title: string; xp_value: number }) => Promise<void>;
+  removeHabit: (habitId: string) => Promise<void>;
+  updatePreferences: (patch: Partial<UserPreferences>) => Promise<void>;
+  updateExerciseConfig: (
+    exerciseId: string,
+    patch: Partial<Pick<WorkoutExercise, 'custom_increment_kg' | 'current_working_weight_kg' | 'rep_min' | 'rep_max' | 'target_sets'>>
+  ) => Promise<void>;
+  logWorkoutSet: (payload: {
+    exerciseId: string;
+    setNumber: number;
+    weightKg: number;
+    repsCompleted: number;
+    rpe?: number | null;
+  }) => Promise<{ overloadReady?: boolean; suggestedWeightKg?: number; rpe?: number | null } | null>;
+  swapWorkoutExercise: (exerciseId: string, newName: string) => Promise<void>;
+  applyDeloadWeek: (pct?: number) => Promise<void>;
+  finishWorkoutSession: (sessionName: string, overloadCount: number) => Promise<void>;
+  toggleMealBlock: (blockId: string) => Promise<void>;
+  addMealBlock: (block: Omit<MealScheduleBlock, 'id' | 'user_id' | 'sort_order' | 'is_active'>) => Promise<void>;
+  addExtraFoodLog: (payload: {
+    input_mode: 'text' | 'image' | 'voice' | 'manual';
+    raw_query?: string;
+    storage_image_path?: string | null;
+    items: ExtraFoodItem[];
+    ai_confidence?: 'high' | 'medium' | 'low' | 'manual';
+  }) => Promise<void>;
+  deleteExtraFoodLog: (logId: string) => Promise<void>;
+  clockBiometrics: (
+    entry: Omit<AthleteBiometrics, 'id' | 'user_id' | 'recorded_at'>
+  ) => Promise<void>;
+  logWeeklyWeighIn: (
+    weekNumber: number,
+    weightKg: number,
+    options?: { hitOverload?: boolean; budgetAdhered?: boolean; topPrNote?: string }
+  ) => Promise<void>;
+  uploadProgressSnapshot: (
+    fileOrBlob: Blob | File,
+    note?: string,
+    weightKg?: number | null
+  ) => Promise<ProgressSnapshot | null>;
+  deleteProgressSnapshot: (id: string) => Promise<void>;
+  refreshPartnerPulse: () => Promise<PartnerPulse | null>;
+  sendPartnerNudge: (msg: string) => Promise<boolean>;
+  lastNudgeError: string | null;
+  lastAutoRegenNotice: AutoRegenNotice | null;
+  dismissAutoRegenNotice: () => void;
+  triggerPlanRegeneration: (
+    triggerSource: 'biometrics' | 'goal' | 'budget' | 'food_ingredients' | 'equipment' | 'reference_split',
+    overrides?: { availableEquipment?: string[]; referenceSplit?: string }
+  ) => Promise<void>;
+  updateBudgetSettings: (patch: Partial<BudgetSettings>) => Promise<void>;
+  upsertBudgetItem: (item: Partial<BudgetItem> & { name: string; unit: string; qty_per_month: number; unit_price: number }) => Promise<void>;
+  deleteBudgetItem: (itemId: string) => Promise<void>;
+  toggleGearOwned: (gearId: string) => Promise<void>;
+  toggleNotificationSchedule: (scheduleId: string, enabled: boolean) => Promise<void>;
+  seedDefaultNotificationSchedules: () => Promise<void>;
+  // AI Coach
+  sendCoachPrompt: (
+    message: string,
+    onSentenceOrOptions?:
+      | ((sentence: string) => void)
+      | { onSentence?: (sentence: string) => void; images?: ChatAttachedImageInput[] }
+  ) => Promise<void>;
+  sendCoachMessage: (
+    message: string,
+    onSentenceOrOptions?:
+      | ((sentence: string) => void)
+      | { onSentence?: (sentence: string) => void; images?: ChatAttachedImageInput[] }
+  ) => Promise<void>;
+  confirmCoachAction: (messageId: string, action: ProposedCoachAction) => Promise<void>;
+  dismissCoachAction: (messageId: string, proposalId: string) => void;
+  undoCoachAudit: (auditId: string) => Promise<void>;
+  coachBusy: boolean;
+}
+
+const AppDataContext = createContext<AppDataContextValue | null>(null);
+const SNAPSHOT_STORAGE_KEY = 'leanbulk_snapshot_v1';
+
+interface CoachReplyPayload {
+  replyText: string;
+  proposedActions?: ProposedCoachAction[];
+  autoAppliedAudits?: AiAuditLogEntry[];
+  executedLocalTools?: Array<{ tool_name: string; args: Record<string, unknown> }>;
+}
+
+function buildLeanCoachContext(
+  curr: AppSnapshot,
+  todayScore: AppDataContextValue['todayScore'],
+  todayNutrition: AppDataContextValue['todayNutrition'],
+  budgetTotals: AppDataContextValue['budgetTotals']
+) {
+  const stalledOrFlagged = curr.weeklyMilestones.filter(
+    (m) => m.status.includes('Stalled') || m.status.includes('Too fast')
+  );
+  const flaggedIds = new Set(stalledOrFlagged.map((m) => m.id));
+  const recentLogged = curr.weeklyMilestones
+    .filter((m) => m.morning_weight_kg !== null && !flaggedIds.has(m.id))
+    .slice(-2);
+  const recentIds = new Set(recentLogged.map((m) => m.id));
+  const nextPending = curr.weeklyMilestones
+    .filter(
+      (m) => m.morning_weight_kg === null && !flaggedIds.has(m.id) && !recentIds.has(m.id)
+    )
+    .slice(0, 2);
+
+  const fatigueSummary = evaluateFatigueAndDeload(
+    curr.recentWorkoutSets ?? [],
+    curr.recentCheckins,
+    curr.workoutExercises
+  );
+  const adaptiveTdeeSummary = computeAdaptiveTdeeAndRollingFuel(
+    curr.biometrics,
+    curr.recentCheckins,
+    curr.recentExtraFoodLogs ?? curr.extraFoodLogs,
+    curr.mealBlocks,
+    {
+      completedMealBlockIds: curr.completedMealBlockIds,
+      todayDate: curr.todayDate,
+      weeklyMilestones: curr.weeklyMilestones,
+    }
+  );
+
+  const DAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const activeWorkoutSplit = [...curr.workoutDays]
+    .sort((a, b) => a.day_of_week - b.day_of_week)
+    .map((day) => {
+      const exList = curr.workoutExercises
+        .filter((e) => e.workout_day_id === day.id && e.is_active)
+        .sort((a, b) => a.sort_order - b.sort_order)
+        .map((e) => `${e.name} (${e.target_sets}x${e.rep_min}-${e.rep_max}, ${e.current_working_weight_kg}kg)`);
+      return `${DAY_SHORT[day.day_of_week] ?? `Day ${day.day_of_week}`} - ${day.session_name}: ${
+        exList.length > 0 ? exList.join(', ') : day.session_type
+      }`;
+    });
+
+  const recentAppChanges = curr.aiAuditLog
+    .filter((a) => !a.reverted_at)
+    .slice(0, 5)
+    .map((a) => a.summary);
+
+  return {
+    biometrics: curr.biometrics[0],
+    preferences: curr.preferences,
+    coachMemory: curr.preferences.coach_memory ?? '',
+    todayScore,
+    todayNutrition,
+    budgetTotals,
+    fatigueSummary,
+    adaptiveTdeeSummary,
+    activeWorkoutSplit,
+    recentAppChanges,
+    weeklyMilestones: [...stalledOrFlagged, ...recentLogged, ...nextPending].slice(0, 4),
+  };
+}
+
+function extractCompletedSentences(buffer: string): { sentences: string[]; remainder: string } {
+  const sentences: string[] = [];
+  let rest = buffer;
+  while (rest.length > 0) {
+    const match = rest.match(/^([\s\S]*?(?:[.!?](?!\d)|\n+))\s+([\s\S]*)$/);
+    if (!match) break;
+    const candidate = match[1].trim();
+    if (candidate) sentences.push(candidate);
+    rest = match[2];
+  }
+  return { sentences, remainder: rest };
+}
+
+async function playCoachVoiceReply(
+  replyText: string,
+  prefs: UserPreferences
+): Promise<void> {
+  if (!prefs.ai_voice_tts_enabled || !replyText.trim()) return;
+  if (typeof window === 'undefined') return;
+
+  const preset = normalizeVoicePreset(prefs.ai_voice_preset);
+  const rate = prefs.ai_voice_rate ?? 1.08;
+
+  if (prefs.ai_hd_voice_enabled) {
+    try {
+      const ttsRes = await fetch('/api/coach/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: replyText, preset, rate }),
+      });
+      const ttsJson = await ttsRes.json().catch(() => null);
+      if (ttsRes.ok && ttsJson?.ok && ttsJson.audioBase64) {
+        const played = await playBase64Audio(
+          ttsJson.audioBase64,
+          ttsJson.mimeType || 'audio/wav',
+          rate
+        );
+        if (played) return;
+      }
+    } catch {
+      // Graceful fallback to browser SpeechSynthesis
+    }
+  }
+
+  await speakWithPreset(replyText, preset, rate);
+}
+
+export function AppDataProvider({ children }: { children: React.ReactNode }) {
+  const [snapshot, setSnapshot] = useState<AppSnapshot>(() => createDefaultSnapshot());
+  const [loading, setLoading] = useState(true);
+  const [syncError, setSyncError] = useState<AppDataContextValue['syncError']>(null);
+  const [tourOpen, setTourOpen] = useState(false);
+  const [offlineQueueCount, setOfflineQueueCount] = useState(0);
+  const [isOnline, setIsOnline] = useState(true);
+  const [coachOpen, setCoachOpen] = useState(false);
+  const [foodModalOpen, setFoodModalOpen] = useState(false);
+  const [coachBusy, setCoachBusy] = useState(false);
+  const [lastNudgeError, setLastNudgeError] = useState<string | null>(null);
+  const [lastAutoRegenNotice, setLastAutoRegenNotice] = useState<AutoRegenNotice | null>(null);
+  const nudgeInFlightRef = useRef(false);
+
+  const dismissAutoRegenNotice = useCallback(() => setLastAutoRegenNotice(null), []);
+
+  const [celebrations, setCelebrations] = useState<CelebrationState>({
+    sRankTriggerCount: 0,
+    levelUpModalOpen: false,
+    levelUpTier: computeAthleteTier(720).current,
+    floatingXpByHabit: {},
+  });
+
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const pushSyncedRef = useRef(false);
+
+  // Silently re-sync existing PushManager subscription on mount once authenticated
+  useEffect(() => {
+    if (!snapshot.authenticated || pushSyncedRef.current) return;
+    pushSyncedRef.current = true;
+    void syncExistingPushPermission().catch(() => {});
+  }, [snapshot.authenticated]);
+
+  // Apply theme & reduced motion classes to <html> and keep synchronous localStorage + color-scheme synced
+  useEffect(() => {
+    const mode = snapshot.preferences.theme_mode ?? 'light';
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem('lbos_theme_mode', mode);
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+
+    const applyEffectiveTheme = () => {
+      const root = document.documentElement;
+      const effective = resolveEffectiveThemeMode(mode);
+      if (effective === 'dark') {
+        root.classList.add('dark');
+        root.style.colorScheme = 'dark';
+      } else {
+        root.classList.remove('dark');
+        root.style.colorScheme = 'light';
+      }
+    };
+
+    applyEffectiveTheme();
+
+    const root = document.documentElement;
+    if (snapshot.preferences.reduced_motion) {
+      root.classList.add('reduced-motion');
+    } else {
+      root.classList.remove('reduced-motion');
+    }
+
+    if (mode !== 'system' || typeof window === 'undefined' || !window.matchMedia) {
+      return;
+    }
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => applyEffectiveTheme();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [snapshot.preferences.theme_mode, snapshot.preferences.reduced_motion]);
+
+  const runBootstrap = useCallback(async () => {
+    setSyncError(null);
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    try {
+      const res = await fetch(`/api/bootstrap?date=${getTodayIsoDate()}`, { cache: 'no-store' });
+      if (res.status === 401) {
+        // Local unauthenticated preview mode keeps local snapshot cleanly
+        return;
+      }
+      if (res.status === 403) {
+        const body = await res.json().catch(() => ({}));
+        setSyncError({
+          category: 'permission',
+          message: body?.error || 'Database permission denied (403).',
+        });
+        return;
+      }
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        setSyncError({
+          category: 'bootstrap',
+          message: body?.error || `Bootstrap sync failed (HTTP ${res.status}).`,
+        });
+        return;
+      }
+
+      const payload = await res.json();
+      if (payload?.ok && payload.data) {
+        const baseDefault = createDefaultSnapshot(payload.data.userId);
+        setSnapshot((prev) => {
+          const nextMerged: AppSnapshot = {
+            ...baseDefault,
+            ...payload.data,
+            preferences: payload.data.preferences ?? baseDefault.preferences,
+            budgetSettings: payload.data.budgetSettings ?? baseDefault.budgetSettings,
+          };
+          for (const key of mutatedKeysRef.current) {
+            (nextMerged as unknown as Record<string, unknown>)[key as string] =
+              (prev as unknown as Record<string, unknown>)[key as string];
+          }
+          snapshotRef.current = nextMerged;
+          void saveLocalSnapshot(SNAPSHOT_STORAGE_KEY, nextMerged);
+          return nextMerged;
+        });
+
+        if (payload.data.authenticated && !payload.data.tourCompleted) {
+          const localSeen =
+            typeof window !== 'undefined' &&
+            window.localStorage.getItem(`leanbulk_tour_seen_${payload.data.userId}`) === 'true';
+          if (!localSeen) {
+            setTourOpen(true);
+          }
+        }
+      }
+    } catch (err) {
+      setSyncError({
+        category: 'network',
+        message: err instanceof Error ? err.message : 'Network error during telemetry sync.',
+      });
+    }
+  }, []);
+
+  // Hydrate from IndexedDB + optional Supabase /api/bootstrap
+  useEffect(() => {
+    let active = true;
+    async function init() {
+      try {
+        const cached = await loadLocalSnapshot<AppSnapshot>(SNAPSHOT_STORAGE_KEY);
+        if (cached && active) {
+          const today = getTodayIsoDate();
+          if (cached.todayDate !== today) {
+            cached.todayDate = today;
+            cached.completedHabitIds = [];
+            cached.completedMealBlockIds = [];
+            cached.extraFoodLogs = [];
+            cached.todayCheckin = {
+              ...cached.todayCheckin,
+              checkin_date: today,
+              hydration_ml: 0,
+              total_xp: 0,
+              completion_pct: 0,
+              day_rank: 'Reset',
+            };
+          }
+          setSnapshot((prev) => {
+            const hydrated: AppSnapshot = {
+              ...prev,
+              ...cached,
+              preferences: cached.preferences ?? prev.preferences,
+              budgetSettings: cached.budgetSettings ?? prev.budgetSettings,
+            };
+            // Preserve any edits the user already made before async IndexedDB hydration resolved
+            for (const key of mutatedKeysRef.current) {
+              (hydrated as unknown as Record<string, unknown>)[key as string] =
+                (prev as unknown as Record<string, unknown>)[key as string];
+            }
+            snapshotRef.current = hydrated;
+            if (mutatedKeysRef.current.size > 0) {
+              void saveLocalSnapshot(SNAPSHOT_STORAGE_KEY, hydrated);
+            }
+            return hydrated;
+          });
+        }
+
+        const qCount = await getQueuedCount();
+        if (active) setOfflineQueueCount(qCount);
+
+        await runBootstrap();
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+    void init();
+
+    const handleOnline = async () => {
+      setIsOnline(true);
+      const { remaining } = await flushMutationQueue();
+      setOfflineQueueCount(remaining);
+    };
+    const handleOffline = () => setIsOnline(false);
+
+    if (typeof window !== 'undefined') {
+      setIsOnline(navigator.onLine);
+      window.addEventListener('online', handleOnline);
+      window.addEventListener('offline', handleOffline);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.register('/sw.js').catch(() => {});
+      }
+    }
+    return () => {
+      active = false;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleOnline);
+        window.removeEventListener('offline', handleOffline);
+      }
+    };
+  }, []);
+
+  const idbFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const debounceTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const pendingDebouncedRef = useRef<
+    Record<string, { endpoint: string; method: 'POST' | 'PATCH' | 'DELETE'; body: Record<string, unknown> }>
+  >({});
+  const regenDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mutatedKeysRef = useRef<Set<keyof AppSnapshot>>(new Set());
+
+  const persistSnapshot = useCallback((updater: (prev: AppSnapshot) => AppSnapshot) => {
+    const prevSnap = snapshotRef.current;
+    const next = updater(prevSnap);
+    const trimmed: AppSnapshot =
+      next.aiMessages.length > 30 || next.aiAuditLog.length > 20
+        ? {
+            ...next,
+            aiMessages: next.aiMessages.slice(-30),
+            aiAuditLog: next.aiAuditLog.slice(0, 20),
+          }
+        : next;
+
+    (Object.keys(trimmed) as Array<keyof AppSnapshot>).forEach((key) => {
+      if (trimmed[key] !== prevSnap[key]) {
+        mutatedKeysRef.current.add(key);
+      }
+    });
+
+    snapshotRef.current = trimmed;
+    setSnapshot(trimmed);
+
+    if (idbFlushTimerRef.current) clearTimeout(idbFlushTimerRef.current);
+    idbFlushTimerRef.current = setTimeout(() => {
+      void saveLocalSnapshot(SNAPSHOT_STORAGE_KEY, trimmed);
+    }, 25);
+  }, []);
+
+  const dispatchServerMutation = useCallback(
+    async (
+      endpoint: string,
+      method: 'POST' | 'PATCH' | 'DELETE',
+      body: Record<string, unknown>,
+      keepalive = false
+    ) => {
+      if (!snapshotRef.current.authenticated) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        const count = await enqueueMutation({
+          id: crypto.randomUUID(),
+          endpoint,
+          method,
+          body,
+        });
+        setOfflineQueueCount(count);
+        return;
+      }
+      try {
+        const res = await fetch(endpoint, {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          keepalive,
+        });
+        if (!res.ok) {
+          if (res.status >= 500) {
+            const count = await enqueueMutation({
+              id: crypto.randomUUID(),
+              endpoint,
+              method,
+              body,
+            });
+            setOfflineQueueCount(count);
+          } else if (res.status !== 401) {
+            const errJson = await res.json().catch(() => null);
+            setSyncError({
+              category: res.status === 403 ? 'permission' : 'bootstrap',
+              message: errJson?.error || `Sync failed (HTTP ${res.status}).`,
+            });
+          }
+        }
+      } catch {
+        const count = await enqueueMutation({
+          id: crypto.randomUUID(),
+          endpoint,
+          method,
+          body,
+        });
+        setOfflineQueueCount(count);
+      }
+    },
+    []
+  );
+
+  const flushPendingDebouncedMutations = useCallback(
+    async (keepalive = false) => {
+      const entries = Object.entries(pendingDebouncedRef.current);
+      if (entries.length === 0) return;
+      for (const [key, item] of entries) {
+        const timer = debounceTimersRef.current[key];
+        if (timer) {
+          clearTimeout(timer);
+          delete debounceTimersRef.current[key];
+        }
+        delete pendingDebouncedRef.current[key];
+        await dispatchServerMutation(item.endpoint, item.method, item.body, keepalive);
+      }
+    },
+    [dispatchServerMutation]
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onHide = () => {
+      if (idbFlushTimerRef.current) {
+        clearTimeout(idbFlushTimerRef.current);
+        idbFlushTimerRef.current = null;
+      }
+      void saveLocalSnapshot(SNAPSHOT_STORAGE_KEY, snapshotRef.current);
+      void flushPendingDebouncedMutations(true);
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') {
+        if (idbFlushTimerRef.current) {
+          clearTimeout(idbFlushTimerRef.current);
+          idbFlushTimerRef.current = null;
+        }
+        void saveLocalSnapshot(SNAPSHOT_STORAGE_KEY, snapshotRef.current);
+        void flushPendingDebouncedMutations(true);
+      }
+    };
+    window.addEventListener('pagehide', onHide);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('pagehide', onHide);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [flushPendingDebouncedMutations]);
+
+  const todayScore = useMemo(
+    () => computeDailyCheckinScore(snapshot.habits, new Set(snapshot.completedHabitIds)),
+    [snapshot.habits, snapshot.completedHabitIds]
+  );
+
+  const totalCumulativeXp = snapshot.cumulativePriorXp + todayScore.totalXp;
+  const athleteTier = useMemo(() => computeAthleteTier(totalCumulativeXp), [totalCumulativeXp]);
+
+  const latestBio = snapshot.biometrics[0];
+
+  const todayNutrition = useMemo(() => {
+    const completedSet = new Set(snapshot.completedMealBlockIds);
+    const plannedKcal = snapshot.mealBlocks
+      .filter((b) => completedSet.has(b.id))
+      .reduce((s, b) => s + b.estimated_kcal, 0);
+    const plannedProteinG = snapshot.mealBlocks
+      .filter((b) => completedSet.has(b.id))
+      .reduce((s, b) => s + Number(b.estimated_protein_g), 0);
+    const extraKcal = snapshot.extraFoodLogs.reduce((s, l) => s + l.total_kcal, 0);
+    const extraProteinG = snapshot.extraFoodLogs.reduce(
+      (s, l) => s + Number(l.total_protein_g),
+      0
+    );
+    return {
+      plannedKcal,
+      plannedProteinG,
+      extraKcal,
+      extraProteinG,
+      totalKcal: plannedKcal + extraKcal,
+      totalProteinG: Math.round((plannedProteinG + extraProteinG) * 10) / 10,
+      calorieTarget: latestBio?.daily_calorie_target ?? 2850,
+      proteinTargetG: latestBio?.daily_protein_target_g ?? 125,
+    };
+  }, [snapshot.mealBlocks, snapshot.completedMealBlockIds, snapshot.extraFoodLogs, latestBio]);
+
+  const budgetTotals = useMemo(() => {
+    const foodExtrasTotal = snapshot.budgetItems
+      .filter((i) => i.is_active)
+      .reduce((s, i) => s + i.qty_per_month * i.unit_price, 0);
+    const gymFee = snapshot.budgetSettings.gym_monthly_fee;
+    const totalMonthly = Math.round((foodExtrasTotal + gymFee) * 100) / 100;
+    const hardMax = snapshot.budgetSettings.hard_max_budget;
+    const bufferLeft = Math.round((hardMax - totalMonthly) * 100) / 100;
+    const utilizationPct = hardMax > 0 ? Math.min(150, Math.round((totalMonthly / hardMax) * 100)) : 0;
+    return {
+      foodExtrasTotal: Math.round(foodExtrasTotal * 100) / 100,
+      gymFee,
+      totalMonthly,
+      hardMax,
+      bufferLeft,
+      utilizationPct,
+    };
+  }, [snapshot.budgetItems, snapshot.budgetSettings]);
+
+  const triggerHabitCelebration = useCallback(
+    (habitId: string, xp: number, prevRank: string, nextRank: string, prevLv: number, nextLv: number, nextTier: AthleteTier) => {
+      const floatId = `${habitId}-${Date.now()}`;
+      setCelebrations((prev) => ({
+        ...prev,
+        sRankTriggerCount:
+          prevRank !== 'S-Rank' && nextRank === 'S-Rank'
+            ? prev.sRankTriggerCount + 1
+            : prev.sRankTriggerCount,
+        levelUpModalOpen: nextLv > prevLv ? true : prev.levelUpModalOpen,
+        levelUpTier: nextLv > prevLv ? nextTier : prev.levelUpTier,
+        floatingXpByHabit: {
+          ...prev.floatingXpByHabit,
+          [habitId]: [...(prev.floatingXpByHabit[habitId] ?? []), { id: floatId, xp }],
+        },
+      }));
+
+      const { sound_enabled, haptics_enabled } = snapshotRef.current.preferences;
+      if (nextLv > prevLv) {
+        playLevelUpFanfare(sound_enabled, haptics_enabled);
+      } else if (prevRank !== 'S-Rank' && nextRank === 'S-Rank') {
+        playSRankStampSound(sound_enabled, haptics_enabled);
+      } else {
+        playHabitCheckSound(sound_enabled, haptics_enabled);
+      }
+
+      setTimeout(() => {
+        setCelebrations((prev) => ({
+          ...prev,
+          floatingXpByHabit: {
+            ...prev.floatingXpByHabit,
+            [habitId]: (prev.floatingXpByHabit[habitId] ?? []).filter((f) => f.id !== floatId),
+          },
+        }));
+      }, 720);
+    },
+    []
+  );
+
+  const toggleHabit = useCallback(
+    async (habitId: string) => {
+      const curr = snapshotRef.current;
+      const habit = curr.habits.find((h) => h.id === habitId);
+      if (!habit) return;
+
+      const wasDone = curr.completedHabitIds.includes(habitId);
+      const nextIds = wasDone
+        ? curr.completedHabitIds.filter((id) => id !== habitId)
+        : [...curr.completedHabitIds, habitId];
+
+      const prevScore = computeDailyCheckinScore(curr.habits, new Set(curr.completedHabitIds));
+      const nextScore = computeDailyCheckinScore(curr.habits, new Set(nextIds));
+      const prevTier = computeAthleteTier(curr.cumulativePriorXp + prevScore.totalXp);
+      const nextTier = computeAthleteTier(curr.cumulativePriorXp + nextScore.totalXp);
+
+      persistSnapshot((prev) => ({
+        ...prev,
+        completedHabitIds: nextIds,
+        todayCheckin: {
+          ...prev.todayCheckin,
+          total_xp: nextScore.totalXp,
+          completion_pct: nextScore.completionPct,
+          day_rank: nextScore.dayRank,
+        },
+      }));
+
+      if (!wasDone) {
+        triggerHabitCelebration(
+          habitId,
+          habit.xp_value,
+          prevScore.dayRank,
+          nextScore.dayRank,
+          prevTier.current.level,
+          nextTier.current.level,
+          nextTier.current
+        );
+      }
+
+      await dispatchServerMutation('/api/checkin/toggle', 'POST', {
+        habitId,
+        checkinDate: curr.todayDate,
+        done: !wasDone,
+        clientMutationId: crypto.randomUUID(),
+      });
+    },
+    [persistSnapshot, triggerHabitCelebration, dispatchServerMutation]
+  );
+
+  const autoSyncNutritionHabits = useCallback(
+    (nextTotalKcal: number, nextTotalProteinG: number) => {
+      const curr = snapshotRef.current;
+      const bio = curr.biometrics[0];
+      const calTarget = bio?.daily_calorie_target ?? 2850;
+      const proTarget = bio?.daily_protein_target_g ?? 125;
+
+      const surplusHabit = curr.habits.find((h) => h.habit_type === 'calorie_auto' && h.is_active);
+      const proteinHabit = curr.habits.find((h) => h.habit_type === 'protein_auto' && h.is_active);
+
+      const toAdd: string[] = [];
+      if (surplusHabit && nextTotalKcal >= calTarget * 0.95 && !curr.completedHabitIds.includes(surplusHabit.id)) {
+        toAdd.push(surplusHabit.id);
+      }
+      if (proteinHabit && nextTotalProteinG >= proTarget * 0.95 && !curr.completedHabitIds.includes(proteinHabit.id)) {
+        toAdd.push(proteinHabit.id);
+      }
+
+      if (toAdd.length > 0) {
+        const nextIds = [...curr.completedHabitIds, ...toAdd];
+        const nextScore = computeDailyCheckinScore(curr.habits, new Set(nextIds));
+        const prevScore = computeDailyCheckinScore(curr.habits, new Set(curr.completedHabitIds));
+        const prevTier = computeAthleteTier(curr.cumulativePriorXp + prevScore.totalXp);
+        const nextTier = computeAthleteTier(curr.cumulativePriorXp + nextScore.totalXp);
+
+        persistSnapshot((prev) => ({
+          ...prev,
+          completedHabitIds: nextIds,
+          todayCheckin: {
+            ...prev.todayCheckin,
+            total_xp: nextScore.totalXp,
+            completion_pct: nextScore.completionPct,
+            day_rank: nextScore.dayRank,
+          },
+        }));
+
+        const firstHabit = curr.habits.find((h) => h.id === toAdd[0]);
+        if (firstHabit) {
+          triggerHabitCelebration(
+            firstHabit.id,
+            firstHabit.xp_value,
+            prevScore.dayRank,
+            nextScore.dayRank,
+            prevTier.current.level,
+            nextTier.current.level,
+            nextTier.current
+          );
+        }
+      }
+    },
+    [persistSnapshot, triggerHabitCelebration]
+  );
+
+  const addWater = useCallback(
+    async (deltaMl: number) => {
+      const curr = snapshotRef.current;
+      const nextHydration = Math.max(0, Math.min(6000, curr.todayCheckin.hydration_ml + deltaMl));
+      const hydrationHabit = curr.habits.find((h) => h.habit_type === 'hydration' && h.is_active);
+      const targetMl = hydrationHabit?.target_numeric ?? 3000;
+
+      persistSnapshot((prev) => ({
+        ...prev,
+        todayCheckin: { ...prev.todayCheckin, hydration_ml: nextHydration },
+      }));
+
+      if (hydrationHabit && nextHydration >= targetMl && !curr.completedHabitIds.includes(hydrationHabit.id)) {
+        await toggleHabit(hydrationHabit.id);
+      } else {
+        await dispatchServerMutation('/api/checkin/toggle', 'POST', {
+          checkinDate: curr.todayDate,
+          hydrationMl: nextHydration,
+          clientMutationId: crypto.randomUUID(),
+        });
+      }
+    },
+    [persistSnapshot, toggleHabit, dispatchServerMutation]
+  );
+
+  const setEnergyRating = useCallback(
+    async (rating: number) => {
+      persistSnapshot((prev) => ({
+        ...prev,
+        todayCheckin: { ...prev.todayCheckin, energy_rating: rating },
+      }));
+      await dispatchServerMutation('/api/checkin/toggle', 'POST', {
+        checkinDate: snapshotRef.current.todayDate,
+        energyRating: rating,
+        clientMutationId: crypto.randomUUID(),
+      });
+    },
+    [persistSnapshot, dispatchServerMutation]
+  );
+
+  const scheduleDebouncedMutation = useCallback(
+    (
+      key: string,
+      endpoint: string,
+      method: 'POST' | 'PATCH' | 'DELETE',
+      body: Record<string, unknown>,
+      delayMs = 350
+    ) => {
+      const existing = debounceTimersRef.current[key];
+      if (existing) clearTimeout(existing);
+      pendingDebouncedRef.current[key] = { endpoint, method, body };
+      debounceTimersRef.current[key] = setTimeout(() => {
+        delete pendingDebouncedRef.current[key];
+        delete debounceTimersRef.current[key];
+        void dispatchServerMutation(endpoint, method, body);
+      }, delayMs);
+    },
+    [dispatchServerMutation]
+  );
+
+  const setDailyNote = useCallback(
+    async (note: string) => {
+      persistSnapshot((prev) => ({
+        ...prev,
+        todayCheckin: { ...prev.todayCheckin, daily_note: note },
+      }));
+      scheduleDebouncedMutation('dailyNote', '/api/checkin/toggle', 'POST', {
+        checkinDate: snapshotRef.current.todayDate,
+        dailyNote: note,
+        clientMutationId: crypto.randomUUID(),
+      });
+    },
+    [persistSnapshot, scheduleDebouncedMutation]
+  );
+
+  const upsertHabit = useCallback(
+    async (habit: Partial<Habit> & { title: string; xp_value: number }) => {
+      persistSnapshot((prev) => {
+        const existingIdx = habit.id ? prev.habits.findIndex((h) => h.id === habit.id) : -1;
+        if (existingIdx >= 0) {
+          const next = [...prev.habits];
+          next[existingIdx] = { ...next[existingIdx], ...habit };
+          return { ...prev, habits: next };
+        }
+        const newHabit: Habit = {
+          id: `h-${crypto.randomUUID().slice(0, 8)}`,
+          user_id: prev.userId,
+          slug: habit.title.toLowerCase().replace(/[^a-z0-9]+/g, '_'),
+          title: habit.title,
+          xp_value: habit.xp_value,
+          habit_type: habit.habit_type ?? 'boolean',
+          target_numeric: habit.target_numeric ?? null,
+          sort_order: prev.habits.length + 1,
+          is_active: true,
+        };
+        return { ...prev, habits: [...prev.habits, newHabit] };
+      });
+      await dispatchServerMutation('/api/settings', 'POST', { type: 'habit_upsert', habit });
+    },
+    [persistSnapshot, dispatchServerMutation]
+  );
+
+  const removeHabit = useCallback(
+    async (habitId: string) => {
+      persistSnapshot((prev) => ({
+        ...prev,
+        habits: prev.habits.filter((h) => h.id !== habitId),
+        completedHabitIds: prev.completedHabitIds.filter((id) => id !== habitId),
+      }));
+      await dispatchServerMutation('/api/settings', 'POST', { type: 'habit_delete', habitId });
+    },
+    [persistSnapshot, dispatchServerMutation]
+  );
+
+  const triggerPlanRegeneration = useCallback(
+    async (
+      triggerSource: 'biometrics' | 'goal' | 'budget' | 'food_ingredients' | 'equipment' | 'reference_split',
+      overrides?: { availableEquipment?: string[]; referenceSplit?: string }
+    ) => {
+      const curr = snapshotRef.current;
+      const latestBio = curr.biometrics[0];
+      if (!latestBio) return;
+
+      const isAutopilot = curr.preferences.ai_autonomy_mode === 'autopilot';
+      const plan = regenerateAthletePlan({
+        userId: curr.userId,
+        biometrics: latestBio,
+        previousCalories: latestBio.daily_calorie_target || null,
+        previousProteinG: latestBio.daily_protein_target_g || null,
+        budgetSettings: curr.budgetSettings,
+        budgetItems: curr.budgetItems,
+        availableEquipment: overrides?.availableEquipment ?? curr.preferences.available_equipment,
+        referenceSplit: overrides?.referenceSplit ?? curr.preferences.reference_workout_split,
+        weightUnit: curr.preferences.weight_unit,
+        defaultIncrementKg: curr.preferences.default_weight_increment_kg,
+        existingWorkoutDays: curr.workoutDays,
+        existingWorkoutExercises: curr.workoutExercises,
+        triggerSource,
+      });
+
+      const shortfallInfo = plan.budgetReport.hasShortfall
+        ? {
+            shortfallAmount: plan.budgetReport.shortfallAmount,
+            minFeasibleMonthlyBudget: plan.budgetReport.minFeasibleMonthlyBudget,
+            explanation: plan.budgetReport.explanation,
+          }
+        : undefined;
+
+      if (!isAutopilot) {
+        const proposal: ProposedCoachAction = {
+          proposal_id: crypto.randomUUID(),
+          tool_name: 'auto_regenerate_plan',
+          title: `Plan Review (${triggerSource.replace('_', ' ')})`,
+          rationale: plan.bullets.join(' '),
+          before_label: `${latestBio.daily_calorie_target} kcal / ${latestBio.daily_protein_target_g}g P`,
+          after_label: `${plan.nextCalories} kcal / ${plan.nextProteinG}g P`,
+          args: {
+            daily_calorie_target: plan.nextCalories,
+            daily_protein_target_g: plan.nextProteinG,
+            weekly_rate_kg: plan.nextWeeklyRateKg,
+            budgetSubstitutions: plan.budgetReport.substitutions,
+            updatedBudgetItems: plan.budgetReport.updatedItems,
+            workoutDays: plan.workoutDays,
+            workoutExercises: plan.workoutExercises,
+          },
+        };
+
+        persistSnapshot((prev) => ({
+          ...prev,
+          aiMessages: [
+            ...prev.aiMessages,
+            {
+              id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+              role: 'assistant',
+              content: `${plan.summary} (Confirm-First mode: approve below to apply).`,
+              proposed_actions: [proposal],
+              created_at: new Date().toISOString(),
+            },
+          ],
+        }));
+
+        setLastAutoRegenNotice({
+          id: proposal.proposal_id,
+          summary: `${plan.summary} (Review in Coach to approve)`,
+          bullets: plan.bullets,
+          applied: false,
+          clampWarnings: plan.clampWarnings,
+          budgetShortfall: shortfallInfo,
+        });
+        return;
+      }
+
+      // Autopilot ON: apply directly to live state + ledger + audit log
+      const beforeSnapshot = {
+        biometrics: latestBio,
+        budgetItems: curr.budgetItems,
+        workoutDays: curr.workoutDays,
+        workoutExercises: curr.workoutExercises,
+      };
+      const localAuditId = `audit-${crypto.randomUUID().slice(0, 6)}`;
+
+      const nextUpdatedBio: AthleteBiometrics = {
+        ...latestBio,
+        daily_calorie_target: plan.nextCalories,
+        daily_protein_target_g: plan.nextProteinG,
+        weekly_rate_kg: plan.nextWeeklyRateKg,
+      };
+
+      const applyTrainingUpdate =
+        triggerSource === 'equipment' ||
+        triggerSource === 'reference_split' ||
+        triggerSource === 'biometrics' ||
+        triggerSource === 'goal';
+
+      // When user explicitly edits an item's quantity or price in Ledger (`food_ingredients`),
+      // report shortfall/feasibility without overwriting their just-typed ingredient quantity.
+      const applyBudgetSubstitutions =
+        triggerSource === 'budget' && plan.budgetReport.substitutions.length > 0;
+
+      const afterSnapshot = {
+        biometrics: nextUpdatedBio,
+        budgetItems: applyBudgetSubstitutions
+          ? plan.budgetReport.updatedItems
+          : curr.budgetItems,
+        workoutDays: applyTrainingUpdate ? plan.workoutDays : curr.workoutDays,
+        workoutExercises: applyTrainingUpdate ? plan.workoutExercises : curr.workoutExercises,
+      };
+
+      const auditEntry: AiAuditLogEntry = {
+        id: localAuditId,
+        user_id: curr.userId,
+        tool_name: 'auto_regenerate_plan',
+        execution_mode: 'autopilot',
+        summary: plan.summary,
+        payload_args: { triggerSource },
+        before_snapshot: beforeSnapshot,
+        after_snapshot: afterSnapshot,
+        reverted_at: null,
+        created_at: new Date().toISOString(),
+      };
+
+      persistSnapshot((prev) => ({
+        ...prev,
+        biometrics: [nextUpdatedBio, ...prev.biometrics.slice(1)],
+        habits: prev.habits.map((h) =>
+          h.habit_type === 'calorie_auto'
+            ? { ...h, title: `Surplus ~${plan.nextCalories.toLocaleString()} kcal`, target_numeric: plan.nextCalories }
+            : h.habit_type === 'protein_auto'
+              ? { ...h, title: `Protein ~${plan.nextProteinG}g+`, target_numeric: plan.nextProteinG }
+              : h
+        ),
+        budgetItems: afterSnapshot.budgetItems,
+        workoutDays: afterSnapshot.workoutDays,
+        workoutExercises: afterSnapshot.workoutExercises,
+        aiAuditLog: [auditEntry, ...prev.aiAuditLog],
+      }));
+
+      setLastAutoRegenNotice({
+        id: localAuditId,
+        summary: plan.summary,
+        bullets: plan.bullets,
+        auditId: localAuditId,
+        applied: true,
+        clampWarnings: plan.clampWarnings,
+        budgetShortfall: shortfallInfo,
+      });
+
+      if (curr.authenticated) {
+        try {
+          const res = await fetch('/api/plan/regenerate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              triggerSource,
+              availableEquipmentOverride: overrides?.availableEquipment,
+              referenceSplitOverride: overrides?.referenceSplit,
+            }),
+          });
+          const json = await res.json().catch(() => null);
+          if (res.ok && json?.ok && json.audit?.id) {
+            const realAudit = json.audit as AiAuditLogEntry;
+            persistSnapshot((prev) => ({
+              ...prev,
+              aiAuditLog: prev.aiAuditLog.map((a) => (a.id === localAuditId ? realAudit : a)),
+            }));
+            setLastAutoRegenNotice((prev) =>
+              prev && prev.id === localAuditId ? { ...prev, id: realAudit.id, auditId: realAudit.id } : prev
+            );
+          }
+        } catch {
+          // Offline / retry safe
+        }
+      }
+    },
+    [persistSnapshot]
+  );
+
+  const updatePreferences = useCallback(
+    async (patch: Partial<UserPreferences>) => {
+      if (patch.theme_mode && typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem('lbos_theme_mode', patch.theme_mode);
+        } catch {
+          // Ignore storage error
+        }
+      }
+      persistSnapshot((prev) => ({
+        ...prev,
+        preferences: { ...prev.preferences, ...patch },
+      }));
+      await dispatchServerMutation('/api/settings', 'POST', { type: 'preferences', patch });
+      if (patch.available_equipment !== undefined) {
+        void triggerPlanRegeneration('equipment', {
+          availableEquipment: patch.available_equipment,
+        });
+      } else if (patch.reference_workout_split !== undefined) {
+        void triggerPlanRegeneration('reference_split', {
+          referenceSplit: patch.reference_workout_split,
+        });
+      }
+    },
+    [persistSnapshot, dispatchServerMutation, triggerPlanRegeneration]
+  );
+
+  const updateExerciseConfig = useCallback(
+    async (
+      exerciseId: string,
+      patch: Partial<Pick<WorkoutExercise, 'custom_increment_kg' | 'current_working_weight_kg' | 'rep_min' | 'rep_max' | 'target_sets'>>
+    ) => {
+      persistSnapshot((prev) => ({
+        ...prev,
+        workoutExercises: prev.workoutExercises.map((ex) =>
+          ex.id === exerciseId ? { ...ex, ...patch } : ex
+        ),
+      }));
+      await dispatchServerMutation('/api/workouts/log-set', 'POST', {
+        action: 'update_exercise',
+        exerciseId,
+        patch,
+        clientMutationId: crypto.randomUUID(),
+      });
+    },
+    [persistSnapshot, dispatchServerMutation]
+  );
+
+  const logWorkoutSet = useCallback(
+    async (payload: {
+      exerciseId: string;
+      setNumber: number;
+      weightKg: number;
+      repsCompleted: number;
+      rpe?: number | null;
+    }) => {
+      const curr = snapshotRef.current;
+      const ex = curr.workoutExercises.find((e) => e.id === payload.exerciseId);
+      const isPr = ex ? payload.weightKg > ex.current_working_weight_kg : false;
+      const localSet: RecentWorkoutSet = {
+        id: `ws-${crypto.randomUUID().slice(0, 8)}`,
+        exercise_id: payload.exerciseId,
+        exercise_name: ex?.name,
+        session_date: curr.todayDate,
+        set_number: payload.setNumber,
+        weight_kg: payload.weightKg,
+        reps_completed: payload.repsCompleted,
+        rpe: payload.rpe ?? null,
+        is_pr: isPr,
+      };
+      persistSnapshot((prev) => ({
+        ...prev,
+        recentWorkoutSets: [localSet, ...(prev.recentWorkoutSets ?? [])].slice(0, 30),
+      }));
+
+      if (!curr.authenticated) return { rpe: payload.rpe ?? null };
+      const body = {
+        action: 'log_set',
+        exerciseId: payload.exerciseId,
+        sessionDate: curr.todayDate,
+        setNumber: payload.setNumber,
+        weightKg: payload.weightKg,
+        repsCompleted: payload.repsCompleted,
+        ...(typeof payload.rpe === 'number' ? { rpe: payload.rpe } : {}),
+        clientMutationId: crypto.randomUUID(),
+      };
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        const count = await enqueueMutation({
+          id: crypto.randomUUID(),
+          endpoint: '/api/workouts/log-set',
+          method: 'POST',
+          body,
+        });
+        setOfflineQueueCount(count);
+        return { rpe: payload.rpe ?? null };
+      }
+      try {
+        const res = await fetch('/api/workouts/log-set', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const json = await res.json().catch(() => null);
+        if (res.ok && json?.ok) return json.data ?? { rpe: payload.rpe ?? null };
+      } catch {
+        const count = await enqueueMutation({
+          id: crypto.randomUUID(),
+          endpoint: '/api/workouts/log-set',
+          method: 'POST',
+          body,
+        });
+        setOfflineQueueCount(count);
+      }
+      return { rpe: payload.rpe ?? null };
+    },
+    [persistSnapshot]
+  );
+
+  const swapWorkoutExercise = useCallback(
+    async (exerciseId: string, newName: string) => {
+      const trimmed = newName.trim();
+      if (!trimmed) return;
+      const curr = snapshotRef.current;
+      const existing = curr.workoutExercises.find((ex) => ex.id === exerciseId);
+      if (!existing) return;
+
+      const swapMatch = getExerciseSwaps(existing.name).find(
+        (s) => s.name.toLowerCase() === trimmed.toLowerCase()
+      );
+      const restSeconds = swapMatch?.restSeconds ?? suggestRestSeconds(trimmed);
+      const formCue = swapMatch?.rationale ?? existing.form_cue;
+
+      persistSnapshot((prev) => ({
+        ...prev,
+        workoutExercises: prev.workoutExercises.map((ex) =>
+          ex.id === exerciseId
+            ? { ...ex, name: trimmed, rest_seconds: restSeconds, form_cue: formCue }
+            : ex
+        ),
+      }));
+
+      await dispatchServerMutation('/api/workouts/log-set', 'POST', {
+        action: 'swap_exercise',
+        exerciseId,
+        newName: trimmed,
+        restSeconds,
+        formCue,
+        clientMutationId: crypto.randomUUID(),
+      });
+    },
+    [persistSnapshot, dispatchServerMutation]
+  );
+
+  const applyDeloadWeek = useCallback(
+    async (pct = 10) => {
+      const safePct = Math.max(5, Math.min(30, pct));
+      const defaultInc = snapshotRef.current.preferences.default_weight_increment_kg || 2.5;
+
+      persistSnapshot((prev) => ({
+        ...prev,
+        workoutExercises: prev.workoutExercises.map((ex) => {
+          if (ex.current_working_weight_kg <= 0) return ex;
+          const inc = resolveOverloadIncrementKg(ex.custom_increment_kg, defaultInc);
+          const raw = ex.current_working_weight_kg * (1 - safePct / 100);
+          let nextWeight = roundTo(Math.round(raw / inc) * inc, 2);
+          if (nextWeight <= 0 && ex.current_working_weight_kg >= inc) {
+            nextWeight = inc;
+          }
+          nextWeight = Math.min(ex.current_working_weight_kg, Math.max(0, nextWeight));
+          return { ...ex, current_working_weight_kg: nextWeight };
+        }),
+      }));
+
+      await dispatchServerMutation('/api/workouts/log-set', 'POST', {
+        action: 'apply_deload',
+        pct: safePct,
+        clientMutationId: crypto.randomUUID(),
+      });
+    },
+    [persistSnapshot, dispatchServerMutation]
+  );
+
+  const finishWorkoutSession = useCallback(
+    async (sessionName: string, overloadCount: number) => {
+      const curr = snapshotRef.current;
+      const workoutHabit = curr.habits.find((h) => h.habit_type === 'workout_auto' && h.is_active);
+      if (workoutHabit && !curr.completedHabitIds.includes(workoutHabit.id)) {
+        await toggleHabit(workoutHabit.id);
+      }
+      await dispatchServerMutation('/api/workouts/log-set', 'POST', {
+        action: 'finish_session',
+        sessionName,
+        overloadCount,
+        sessionDate: curr.todayDate,
+        clientMutationId: crypto.randomUUID(),
+      });
+    },
+    [toggleHabit, dispatchServerMutation]
+  );
+
+  const toggleMealBlock = useCallback(
+    async (blockId: string) => {
+      const curr = snapshotRef.current;
+      const exists = curr.completedMealBlockIds.includes(blockId);
+      const nextBlocks = exists
+        ? curr.completedMealBlockIds.filter((id) => id !== blockId)
+        : [...curr.completedMealBlockIds, blockId];
+
+      persistSnapshot((prev) => ({
+        ...prev,
+        completedMealBlockIds: nextBlocks,
+      }));
+
+      // Recompute nutrition totals & auto-sync Surplus/Protein habits
+      const completedSet = new Set(nextBlocks);
+      const plannedKcal = curr.mealBlocks
+        .filter((b) => completedSet.has(b.id))
+        .reduce((s, b) => s + b.estimated_kcal, 0);
+      const plannedPro = curr.mealBlocks
+        .filter((b) => completedSet.has(b.id))
+        .reduce((s, b) => s + Number(b.estimated_protein_g), 0);
+      const extraKcal = curr.extraFoodLogs.reduce((s, l) => s + l.total_kcal, 0);
+      const extraPro = curr.extraFoodLogs.reduce((s, l) => s + Number(l.total_protein_g), 0);
+      autoSyncNutritionHabits(plannedKcal + extraKcal, plannedPro + extraPro);
+
+      await dispatchServerMutation('/api/food/log', 'PATCH', {
+        action: 'toggle_meal_block',
+        blockId,
+        completed: !exists,
+        logDate: curr.todayDate,
+      });
+    },
+    [persistSnapshot, autoSyncNutritionHabits, dispatchServerMutation]
+  );
+
+  const addMealBlock = useCallback(
+    async (block: Omit<MealScheduleBlock, 'id' | 'user_id' | 'sort_order' | 'is_active'>) => {
+      persistSnapshot((prev) => ({
+        ...prev,
+        mealBlocks: [
+          ...prev.mealBlocks,
+          {
+            ...block,
+            id: `mb-${crypto.randomUUID().slice(0, 8)}`,
+            user_id: prev.userId,
+            sort_order: prev.mealBlocks.length + 1,
+            is_active: true,
+          },
+        ].sort((a, b) => a.block_time.localeCompare(b.block_time)),
+      }));
+    },
+    [persistSnapshot]
+  );
+
+  const addExtraFoodLog = useCallback(
+    async (payload: {
+      input_mode: 'text' | 'image' | 'voice' | 'manual';
+      raw_query?: string;
+      storage_image_path?: string | null;
+      items: ExtraFoodItem[];
+      ai_confidence?: 'high' | 'medium' | 'low' | 'manual';
+    }) => {
+      const curr = snapshotRef.current;
+      const total_kcal = payload.items.reduce((s, i) => s + Math.round(i.kcal), 0);
+      const total_protein_g = Math.round(payload.items.reduce((s, i) => s + i.protein_g, 0) * 10) / 10;
+      const total_carbs_g = Math.round(payload.items.reduce((s, i) => s + i.carbs_g, 0) * 10) / 10;
+      const total_fat_g = Math.round(payload.items.reduce((s, i) => s + i.fat_g, 0) * 10) / 10;
+
+      const newLog = {
+        id: `ef-${crypto.randomUUID().slice(0, 8)}`,
+        user_id: curr.userId,
+        log_date: curr.todayDate,
+        logged_at: new Date().toISOString(),
+        input_mode: payload.input_mode,
+        raw_query: payload.raw_query ?? null,
+        storage_image_path: payload.storage_image_path ?? null,
+        items_json: payload.items,
+        total_kcal,
+        total_protein_g,
+        total_carbs_g,
+        total_fat_g,
+        ai_confidence: payload.ai_confidence ?? 'manual',
+      };
+
+      const nextLogs = [newLog, ...curr.extraFoodLogs];
+      persistSnapshot((prev) => ({
+        ...prev,
+        extraFoodLogs: nextLogs,
+      }));
+
+      // Auto-roll up into Surplus & Protein habits
+      const completedSet = new Set(curr.completedMealBlockIds);
+      const plannedKcal = curr.mealBlocks
+        .filter((b) => completedSet.has(b.id))
+        .reduce((s, b) => s + b.estimated_kcal, 0);
+      const plannedPro = curr.mealBlocks
+        .filter((b) => completedSet.has(b.id))
+        .reduce((s, b) => s + Number(b.estimated_protein_g), 0);
+      const extraKcal = nextLogs.reduce((s, l) => s + l.total_kcal, 0);
+      const extraPro = nextLogs.reduce((s, l) => s + Number(l.total_protein_g), 0);
+      autoSyncNutritionHabits(plannedKcal + extraKcal, plannedPro + extraPro);
+
+      await dispatchServerMutation('/api/food/log', 'POST', {
+        logDate: curr.todayDate,
+        input_mode: payload.input_mode,
+        raw_query: payload.raw_query,
+        storage_image_path: payload.storage_image_path,
+        items: payload.items,
+        ai_confidence: payload.ai_confidence,
+      });
+    },
+    [persistSnapshot, autoSyncNutritionHabits, dispatchServerMutation]
+  );
+
+  const deleteExtraFoodLog = useCallback(
+    async (logId: string) => {
+      persistSnapshot((prev) => ({
+        ...prev,
+        extraFoodLogs: prev.extraFoodLogs.filter((l) => l.id !== logId),
+      }));
+      await dispatchServerMutation('/api/food/log', 'DELETE', { logId });
+    },
+    [persistSnapshot, dispatchServerMutation]
+  );
+
+  const clockBiometrics = useCallback(
+    async (entry: Omit<AthleteBiometrics, 'id' | 'user_id' | 'recorded_at'>) => {
+      const curr = snapshotRef.current;
+      const newBio: AthleteBiometrics = {
+        ...entry,
+        id: `bio-${crypto.randomUUID().slice(0, 8)}`,
+        user_id: curr.userId,
+        recorded_at: new Date().toISOString(),
+      };
+      persistSnapshot((prev) => {
+        let nextMilestones = prev.weeklyMilestones;
+        if (entry.weight_kg > 0) {
+          const rate = entry.weekly_rate_kg ?? 0.25;
+          const goal =
+            entry.target_weight_kg && entry.target_weight_kg > 0 ? entry.target_weight_kg : null;
+          nextMilestones = prev.weeklyMilestones.map((m) => {
+            let proj = Number((entry.weight_kg + m.week_number * rate).toFixed(2));
+            if (goal !== null) {
+              proj = rate >= 0 ? Math.min(goal, proj) : Math.max(goal, proj);
+            }
+            return {
+              ...m,
+              target_weight_kg: proj,
+              ...(m.week_number === 0 && m.morning_weight_kg === null
+                ? {
+                    morning_weight_kg: entry.weight_kg,
+                    weigh_in_date: prev.todayDate,
+                    weekly_change_kg: 0,
+                    status: 'Baseline' as const,
+                  }
+                : {}),
+            };
+          });
+        }
+        return {
+          ...prev,
+          biometrics: [newBio, ...prev.biometrics],
+          weeklyMilestones: nextMilestones,
+        };
+      });
+      await dispatchServerMutation('/api/biometrics', 'POST', entry as unknown as Record<string, unknown>);
+      void triggerPlanRegeneration('biometrics');
+    },
+    [persistSnapshot, dispatchServerMutation, triggerPlanRegeneration]
+  );
+
+  const logWeeklyWeighIn = useCallback(
+    async (
+      weekNumber: number,
+      weightKg: number,
+      options?: { hitOverload?: boolean; budgetAdhered?: boolean; topPrNote?: string }
+    ) => {
+      persistSnapshot((prev) => {
+        const sorted = [...prev.weeklyMilestones].sort((a, b) => a.week_number - b.week_number);
+        const prevWeek = sorted.find((w) => w.week_number === weekNumber - 1);
+        const threeWksAgo = sorted.find((w) => w.week_number === weekNumber - 3);
+        const bio = prev.biometrics[0];
+        const finalGoal = bio?.target_weight_kg ?? 65.0;
+        const rate = bio?.weekly_rate_kg ?? 0.25;
+
+        const { weeklyChangeKg, status } = evaluateMilestoneStatus({
+          weekNumber,
+          morningWeightKg: weightKg,
+          previousWeightKg: prevWeek?.morning_weight_kg ?? null,
+          weightThreeWeeksAgoKg: threeWksAgo?.morning_weight_kg ?? null,
+          finalGoalWeightKg: finalGoal,
+          targetWeeklyRateKg: rate,
+        });
+
+        const updated = sorted.map((w) =>
+          w.week_number === weekNumber
+            ? {
+                ...w,
+                morning_weight_kg: weightKg,
+                weigh_in_date: prev.todayDate,
+                weekly_change_kg: weeklyChangeKg,
+                status,
+                hit_overload: options?.hitOverload ?? w.hit_overload,
+                budget_adhered: options?.budgetAdhered ?? w.budget_adhered,
+                top_pr_note: options?.topPrNote ?? w.top_pr_note,
+              }
+            : w
+        );
+
+        return { ...prev, weeklyMilestones: updated };
+      });
+      await dispatchServerMutation('/api/biometrics', 'POST', {
+        type: 'weekly_milestone',
+        weekNumber,
+        weightKg,
+        ...options,
+      });
+    },
+    [persistSnapshot, dispatchServerMutation]
+  );
+
+  const uploadProgressSnapshot = useCallback(
+    async (fileOrBlob: Blob | File, note = '', weightKg?: number | null): Promise<ProgressSnapshot | null> => {
+      const curr = snapshotRef.current;
+      const cleanNote = note.trim().slice(0, 300);
+      const validWeight =
+        typeof weightKg === 'number' && Number.isFinite(weightKg) && weightKg > 0
+          ? roundTo(weightKg, 2)
+          : null;
+
+      if (!curr.authenticated) {
+        const previewUrl =
+          typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+            ? URL.createObjectURL(fileOrBlob)
+            : null;
+        const localSnap: ProgressSnapshot = {
+          id: `ps-${crypto.randomUUID().slice(0, 8)}`,
+          user_id: curr.userId,
+          snapshot_date: curr.todayDate,
+          storage_path: `${curr.userId}/progress/local-${Date.now()}.webp`,
+          signed_url: previewUrl,
+          note: cleanNote,
+          weight_kg: validWeight,
+          created_at: new Date().toISOString(),
+        };
+        persistSnapshot((prev) => ({
+          ...prev,
+          progressSnapshots: [localSnap, ...(prev.progressSnapshots ?? [])],
+        }));
+        return localSnap;
+      }
+
+      const form = new FormData();
+      const fileObj =
+        fileOrBlob instanceof File
+          ? fileOrBlob
+          : new File([fileOrBlob], `snapshot-${Date.now()}.webp`, {
+              type: fileOrBlob.type || 'image/webp',
+            });
+      form.append('image', fileObj);
+      form.append('note', cleanNote);
+      form.append('snapshotDate', curr.todayDate);
+      if (validWeight !== null) {
+        form.append('weightKg', String(validWeight));
+      }
+
+      const res = await fetch('/api/biometrics', {
+        method: 'POST',
+        body: form,
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.ok || !json.data) {
+        throw new Error(json?.error || `Progress snapshot upload failed (HTTP ${res.status})`);
+      }
+
+      const saved = json.data as ProgressSnapshot;
+      persistSnapshot((prev) => ({
+        ...prev,
+        progressSnapshots: [saved, ...(prev.progressSnapshots ?? [])],
+      }));
+      return saved;
+    },
+    [persistSnapshot]
+  );
+
+  const deleteProgressSnapshot = useCallback(
+    async (id: string) => {
+      persistSnapshot((prev) => ({
+        ...prev,
+        progressSnapshots: (prev.progressSnapshots ?? []).filter((s) => s.id !== id),
+      }));
+      await dispatchServerMutation('/api/biometrics', 'DELETE', {
+        type: 'progress_snapshot',
+        id,
+      });
+    },
+    [persistSnapshot, dispatchServerMutation]
+  );
+
+  const refreshPartnerPulse = useCallback(async (): Promise<PartnerPulse | null> => {
+    if (!snapshotRef.current.authenticated) {
+      return snapshotRef.current.partnerPulse ?? null;
+    }
+    try {
+      const res = await fetch('/api/partner', { cache: 'no-store' });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.ok) {
+        const pulse = (json.data ?? null) as PartnerPulse | null;
+        persistSnapshot((prev) => ({ ...prev, partnerPulse: pulse }));
+        return pulse;
+      }
+    } catch {
+      // Transient offline / network errors handled cleanly
+    }
+    return snapshotRef.current.partnerPulse ?? null;
+  }, [persistSnapshot]);
+
+  const sendPartnerNudge = useCallback(
+    async (msg: string): Promise<boolean> => {
+      const trimmed = msg.trim().slice(0, 140);
+      if (!trimmed) {
+        setLastNudgeError('Enter a short message (1–140 chars).');
+        return false;
+      }
+      if (!snapshotRef.current.authenticated) {
+        setLastNudgeError('Sign in with your partner account to send nudges.');
+        return false;
+      }
+      if (nudgeInFlightRef.current) return false;
+      nudgeInFlightRef.current = true;
+      setLastNudgeError(null);
+
+      const optimisticId = `nudge-opt-${crypto.randomUUID().slice(0, 6)}`;
+      const optimisticNudge = {
+        id: optimisticId,
+        sender_id: snapshotRef.current.userId,
+        recipient_id: 'partner',
+        is_from_me: true,
+        message: trimmed,
+        created_at: new Date().toISOString(),
+      };
+
+      // Instant optimistic update for zero perceived lag
+      persistSnapshot((prev) => ({
+        ...prev,
+        partnerPulse: prev.partnerPulse
+          ? {
+              ...prev.partnerPulse,
+              recent_nudges: [optimisticNudge, ...(prev.partnerPulse.recent_nudges ?? [])].slice(0, 10),
+            }
+          : prev.partnerPulse,
+      }));
+
+      try {
+        const res = await fetch('/api/partner', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: trimmed }),
+        });
+        const json = await res.json().catch(() => null);
+        if (!res.ok || !json?.ok) {
+          persistSnapshot((prev) => ({
+            ...prev,
+            partnerPulse: prev.partnerPulse
+              ? {
+                  ...prev.partnerPulse,
+                  recent_nudges: (prev.partnerPulse.recent_nudges ?? []).filter((n) => n.id !== optimisticId),
+                }
+              : prev.partnerPulse,
+          }));
+          setLastNudgeError(json?.error || 'Partner has not opted into Partner Pulse yet.');
+          return false;
+        }
+        if (json.data) {
+          persistSnapshot((prev) => ({
+            ...prev,
+            partnerPulse: prev.partnerPulse
+              ? {
+                  ...prev.partnerPulse,
+                  recent_nudges: (prev.partnerPulse.recent_nudges ?? []).map((n) =>
+                    n.id === optimisticId ? json.data : n
+                  ),
+                }
+              : prev.partnerPulse,
+          }));
+        }
+        return true;
+      } catch {
+        persistSnapshot((prev) => ({
+          ...prev,
+          partnerPulse: prev.partnerPulse
+            ? {
+                ...prev.partnerPulse,
+                recent_nudges: (prev.partnerPulse.recent_nudges ?? []).filter((n) => n.id !== optimisticId),
+              }
+            : prev.partnerPulse,
+        }));
+        setLastNudgeError('Network error sending nudge.');
+        return false;
+      } finally {
+        nudgeInFlightRef.current = false;
+      }
+    },
+    [persistSnapshot]
+  );
+
+  const updateBudgetSettings = useCallback(
+    async (patch: Partial<BudgetSettings>) => {
+      persistSnapshot((prev) => ({
+        ...prev,
+        budgetSettings: { ...prev.budgetSettings, ...patch },
+      }));
+      scheduleDebouncedMutation('budgetSettings', '/api/ledger', 'POST', {
+        type: 'budget_settings',
+        patch,
+      });
+      if (regenDebounceTimerRef.current) clearTimeout(regenDebounceTimerRef.current);
+      regenDebounceTimerRef.current = setTimeout(() => {
+        void triggerPlanRegeneration('budget');
+      }, 550);
+    },
+    [persistSnapshot, scheduleDebouncedMutation, triggerPlanRegeneration]
+  );
+
+  const upsertBudgetItem = useCallback(
+    async (item: Partial<BudgetItem> & { name: string; unit: string; qty_per_month: number; unit_price: number }) => {
+      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const clientOrExistingId = item.id && uuidPattern.test(item.id) ? item.id : crypto.randomUUID();
+      const normalizedItem = {
+        ...item,
+        id: clientOrExistingId,
+      };
+
+      persistSnapshot((prev) => {
+        const idx = item.id
+          ? prev.budgetItems.findIndex((i) => i.id === item.id || i.id === clientOrExistingId)
+          : -1;
+        if (idx >= 0) {
+          const next = [...prev.budgetItems];
+          next[idx] = { ...next[idx], ...item, id: next[idx].id };
+          return { ...prev, budgetItems: next };
+        }
+        return {
+          ...prev,
+          budgetItems: [
+            ...prev.budgetItems,
+            {
+              id: clientOrExistingId,
+              user_id: prev.userId,
+              name: item.name,
+              unit: item.unit,
+              qty_per_month: item.qty_per_month,
+              unit_price: item.unit_price,
+              notes: item.notes ?? null,
+              is_active: true,
+              sort_order: prev.budgetItems.length + 1,
+            },
+          ],
+        };
+      });
+
+      const resolvedId =
+        snapshotRef.current.budgetItems.find(
+          (i) => i.id === item.id || i.id === clientOrExistingId
+        )?.id ?? clientOrExistingId;
+      const payloadId = uuidPattern.test(resolvedId) ? resolvedId : undefined;
+
+      scheduleDebouncedMutation(
+        `budgetItem-${resolvedId}`,
+        '/api/ledger',
+        'POST',
+        {
+          type: 'budget_item_upsert',
+          item: {
+            ...(payloadId ? { id: payloadId } : {}),
+            name: normalizedItem.name,
+            unit: normalizedItem.unit,
+            qty_per_month: normalizedItem.qty_per_month,
+            unit_price: normalizedItem.unit_price,
+            notes: normalizedItem.notes ?? null,
+          },
+        }
+      );
+
+      if (regenDebounceTimerRef.current) clearTimeout(regenDebounceTimerRef.current);
+      regenDebounceTimerRef.current = setTimeout(() => {
+        void triggerPlanRegeneration('food_ingredients');
+      }, 550);
+    },
+    [persistSnapshot, scheduleDebouncedMutation, triggerPlanRegeneration]
+  );
+
+  const deleteBudgetItem = useCallback(
+    async (itemId: string) => {
+      persistSnapshot((prev) => ({
+        ...prev,
+        budgetItems: prev.budgetItems.filter((i) => i.id !== itemId),
+      }));
+      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      if (uuidPattern.test(itemId)) {
+        await dispatchServerMutation('/api/ledger', 'POST', { type: 'budget_item_delete', itemId });
+      }
+      void triggerPlanRegeneration('food_ingredients');
+    },
+    [persistSnapshot, dispatchServerMutation, triggerPlanRegeneration]
+  );
+
+  const toggleGearOwned = useCallback(
+    async (gearId: string) => {
+      persistSnapshot((prev) => ({
+        ...prev,
+        gearItems: prev.gearItems.map((g) =>
+          g.id === gearId ? { ...g, already_have: !g.already_have } : g
+        ),
+      }));
+      await dispatchServerMutation('/api/ledger', 'POST', { type: 'gear_toggle', gearId });
+    },
+    [persistSnapshot, dispatchServerMutation]
+  );
+
+  const toggleNotificationSchedule = useCallback(
+    async (scheduleId: string, enabled: boolean) => {
+      persistSnapshot((prev) => ({
+        ...prev,
+        notificationSchedules: prev.notificationSchedules.map((s) =>
+          s.id === scheduleId ? { ...s, enabled } : s
+        ),
+      }));
+      await dispatchServerMutation('/api/settings', 'POST', {
+        type: 'notification_toggle',
+        scheduleId,
+        enabled,
+      });
+    },
+    [persistSnapshot, dispatchServerMutation]
+  );
+
+  const seedDefaultNotificationSchedules = useCallback(async () => {
+    const curr = snapshotRef.current;
+    const existingTimes = new Set(
+      curr.notificationSchedules.map((s) => s.trigger_time.slice(0, 5))
+    );
+    const missing = DEFAULT_NOTIFICATION_CADENCE.filter(
+      (item) => !existingTimes.has(item.trigger_time)
+    );
+    if (missing.length > 0) {
+      persistSnapshot((prev) => ({
+        ...prev,
+        notificationSchedules: [
+          ...prev.notificationSchedules,
+          ...missing.map((item) => ({
+            id: `ns-${crypto.randomUUID().slice(0, 8)}`,
+            user_id: prev.userId,
+            ...item,
+            enabled: true,
+          })),
+        ].sort((a, b) => a.trigger_time.localeCompare(b.trigger_time)),
+      }));
+    }
+    if (curr.authenticated) {
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'notification_seed_defaults' }),
+        });
+        const json = await res.json().catch(() => null);
+        if (res.ok && json?.ok && Array.isArray(json.schedules)) {
+          persistSnapshot((prev) => ({
+            ...prev,
+            notificationSchedules: json.schedules,
+          }));
+        }
+      } catch {
+        // Handled cleanly on offline/transient error
+      }
+    }
+  }, [persistSnapshot]);
+
+  // Local deterministic execution helper for Confirm-First / Autopilot / Undo
+  const applyLocalCoachTool = useCallback(
+    (toolName: string, args: Record<string, unknown>, mode: 'confirm_first' | 'autopilot'): AiAuditLogEntry => {
+      const curr = snapshotRef.current;
+      const beforeSnapshot = {
+        biometrics: curr.biometrics[0],
+        budgetItems: curr.budgetItems,
+        budgetSettings: curr.budgetSettings,
+        gearItems: curr.gearItems,
+        workoutDays: curr.workoutDays,
+        workoutExercises: curr.workoutExercises,
+        preferences: curr.preferences,
+      };
+      let summary = `Executed ${toolName}`;
+
+      if (toolName === 'adjust_nutrition_targets') {
+        const kcal = Number(args.daily_calorie_target ?? curr.biometrics[0]?.daily_calorie_target ?? 2850);
+        const protein = Number(args.daily_protein_target_g ?? curr.biometrics[0]?.daily_protein_target_g ?? 125);
+        summary = `Nutrition targets updated to ${kcal} kcal / ${protein}g protein`;
+        persistSnapshot((prev) => {
+          const latest = prev.biometrics[0];
+          const updatedBio = latest
+            ? [{ ...latest, daily_calorie_target: kcal, daily_protein_target_g: protein }, ...prev.biometrics.slice(1)]
+            : prev.biometrics;
+          const updatedHabits = prev.habits.map((h) =>
+            h.habit_type === 'calorie_auto'
+              ? { ...h, title: `Surplus ~${kcal.toLocaleString()} kcal`, target_numeric: kcal }
+              : h.habit_type === 'protein_auto'
+                ? { ...h, title: `Protein ~${protein}g+`, target_numeric: protein }
+                : h
+          );
+          return { ...prev, biometrics: updatedBio, habits: updatedHabits };
+        });
+      } else if (toolName === 'update_budget_plan') {
+        summary = String(args.reason ?? 'Budget swapped to preserve protein per rupee');
+        const changes = (args.changes as Array<Record<string, unknown>>) ?? [];
+        persistSnapshot((prev) => {
+          let nextItems = [...prev.budgetItems];
+          for (const ch of changes) {
+            if (ch.action === 'update' && ch.name) {
+              nextItems = nextItems.map((it) =>
+                it.name.toLowerCase().includes(String(ch.name).toLowerCase())
+                  ? {
+                      ...it,
+                      qty_per_month: Number(ch.qty_per_month ?? it.qty_per_month),
+                      unit_price: Number(ch.unit_price ?? it.unit_price),
+                    }
+                  : it
+              );
+            } else if (ch.action === 'remove' && ch.name) {
+              nextItems = nextItems.filter(
+                (it) => !it.name.toLowerCase().includes(String(ch.name).toLowerCase())
+              );
+            } else if (ch.action === 'add' && ch.name) {
+              nextItems.push({
+                id: crypto.randomUUID(),
+                user_id: prev.userId,
+                name: String(ch.name),
+                unit: String(ch.unit ?? 'kg'),
+                qty_per_month: Number(ch.qty_per_month ?? 1),
+                unit_price: Number(ch.unit_price ?? 100),
+                notes: ch.notes ? String(ch.notes) : null,
+                is_active: true,
+                sort_order: nextItems.length + 1,
+              });
+            }
+          }
+          return { ...prev, budgetItems: nextItems };
+        });
+      } else if (toolName === 'manage_gear_or_supplement') {
+        const name = String(args.name ?? 'Creatine Monohydrate');
+        summary = `Promoted ${name} to Must protocol`;
+        persistSnapshot((prev) => ({
+          ...prev,
+          gearItems: prev.gearItems.map((g) =>
+            g.name.toLowerCase().includes(name.toLowerCase()) ? { ...g, priority: 'Must' } : g
+          ),
+        }));
+      } else if (toolName === 'log_extra_food') {
+        const items = (args.items as ExtraFoodItem[]) ?? [];
+        summary = `Logged ${items.map((i) => i.name).join(', ')}`;
+        void addExtraFoodLog({
+          input_mode: 'voice',
+          raw_query: summary,
+          items,
+          ai_confidence: 'medium',
+        });
+      } else if (toolName === 'update_biometrics_stat') {
+        const weight = args.weight_kg ? Number(args.weight_kg) : curr.biometrics[0]?.weight_kg ?? 61.8;
+        summary = `Logged new weight ${weight} kg`;
+        const latest = curr.biometrics[0];
+        if (latest) {
+          void clockBiometrics({
+            ...latest,
+            weight_kg: weight,
+            waist_cm: args.waist_cm ? Number(args.waist_cm) : latest.waist_cm,
+            chest_cm: args.chest_cm ? Number(args.chest_cm) : latest.chest_cm,
+            arms_cm: args.arms_cm ? Number(args.arms_cm) : latest.arms_cm,
+          });
+        }
+      } else if (toolName === 'update_coach_memory') {
+        const note = String(args.memory_note ?? '').trim();
+        const memMode = args.mode === 'replace' ? 'replace' : 'append';
+        summary = `Updated coach memory (${memMode})`;
+        persistSnapshot((prev) => {
+          const existing = prev.preferences.coach_memory?.trim() ?? '';
+          const nextMemory =
+            memMode === 'replace'
+              ? note
+              : [existing, note].filter(Boolean).join('\n').slice(0, 4000);
+          return {
+            ...prev,
+            preferences: { ...prev.preferences, coach_memory: nextMemory },
+          };
+        });
+      } else if (toolName === 'apply_deload_week') {
+        const pct = Math.max(5, Math.min(30, Number(args.reduction_pct ?? 10)));
+        const defaultInc = curr.preferences.default_weight_increment_kg || 2.5;
+        summary = String(args.reason ?? `Applied -${pct}% deload week across working lifts`);
+        persistSnapshot((prev) => ({
+          ...prev,
+          workoutExercises: prev.workoutExercises.map((ex) => {
+            if (ex.current_working_weight_kg <= 0) return ex;
+            const inc = resolveOverloadIncrementKg(ex.custom_increment_kg, defaultInc);
+            const raw = ex.current_working_weight_kg * (1 - pct / 100);
+            let nextWeight = roundTo(Math.round(raw / inc) * inc, 2);
+            if (nextWeight <= 0 && ex.current_working_weight_kg >= inc) nextWeight = inc;
+            nextWeight = Math.min(ex.current_working_weight_kg, Math.max(0, nextWeight));
+            return { ...ex, current_working_weight_kg: nextWeight };
+          }),
+        }));
+      } else if (toolName === 'apply_equipment_plan') {
+        const rawDays = (args.days as Array<{
+          day_of_week: number;
+          session_name: string;
+          session_type: 'lifting' | 'athletic' | 'active_rest' | 'full_rest';
+          notes?: string | null;
+          exercises?: Array<{
+            name: string;
+            target_sets: number;
+            rep_min: number;
+            rep_max: number;
+            custom_increment_kg?: number | null;
+            current_working_weight_kg?: number;
+          }>;
+        }>) ?? [];
+        summary = String(args.coachSummary ?? args.reason ?? `Applied ${rawDays.length}-day equipment-matched split`);
+        persistSnapshot((prev) => {
+          if (rawDays.length === 0) return prev;
+          const nextDays: WorkoutDay[] = rawDays.map((d) => ({
+            id: `wd-${d.day_of_week}-${crypto.randomUUID().slice(0, 6)}`,
+            user_id: prev.userId,
+            day_of_week: d.day_of_week,
+            session_name: d.session_name,
+            session_type: d.session_type,
+            notes: d.notes ?? null,
+          }));
+          const dayIdByDow = new Map(nextDays.map((d) => [d.day_of_week, d.id]));
+          const nextExercises: WorkoutExercise[] = [];
+          for (const d of rawDays) {
+            const wdId = dayIdByDow.get(d.day_of_week);
+            if (!wdId) continue;
+            const rawDayEx: WorkoutExercise[] = [];
+            (d.exercises ?? []).forEach((ex, idx) => {
+              rawDayEx.push({
+                id: `ex-${crypto.randomUUID().slice(0, 8)}`,
+                user_id: prev.userId,
+                workout_day_id: wdId,
+                name: ex.name,
+                quality: inferExerciseQuality(ex.name),
+                target_sets: ex.target_sets ?? 3,
+                rep_min: ex.rep_min ?? 8,
+                rep_max: ex.rep_max ?? 12,
+                rep_unit: 'reps',
+                custom_increment_kg: ex.custom_increment_kg ?? null,
+                current_working_weight_kg: ex.current_working_weight_kg ?? 0,
+                rest_seconds: suggestRestSeconds(ex.name),
+                form_cue: null,
+                sort_order: idx + 1,
+                is_active: true,
+              });
+            });
+            const orderedDayEx = orderExercisesByQuality(rawDayEx);
+            nextExercises.push(...orderedDayEx);
+            const targetDay = nextDays.find((nd) => nd.id === wdId);
+            if (targetDay) {
+              const prep = buildSessionPrepAndCooldown(targetDay, orderedDayEx, prev.preferences.weight_unit);
+              targetDay.warmup_blocks = prep.warmup;
+              targetDay.cooldown_blocks = prep.cooldown;
+            }
+          }
+          return {
+            ...prev,
+            workoutDays: nextDays,
+            workoutExercises: nextExercises,
+          };
+        });
+      } else if (toolName === 'auto_regenerate_plan') {
+        const kcal = Number(args.daily_calorie_target ?? curr.biometrics[0]?.daily_calorie_target ?? 2850);
+        const pro = Number(args.daily_protein_target_g ?? curr.biometrics[0]?.daily_protein_target_g ?? 125);
+        summary = `Applied regenerated plan (${kcal} kcal / ${pro}g protein)`;
+        persistSnapshot((prev) => {
+          const latest = prev.biometrics[0];
+          const updatedBio = latest
+            ? [{ ...latest, daily_calorie_target: kcal, daily_protein_target_g: pro }, ...prev.biometrics.slice(1)]
+            : prev.biometrics;
+          return {
+            ...prev,
+            biometrics: updatedBio,
+            budgetItems: (args.updatedBudgetItems as BudgetItem[] | undefined) ?? prev.budgetItems,
+            workoutDays: (args.workoutDays as typeof prev.workoutDays | undefined) ?? prev.workoutDays,
+            workoutExercises: (args.workoutExercises as WorkoutExercise[] | undefined) ?? prev.workoutExercises,
+          };
+        });
+      } else if (toolName === 'update_workout_plan') {
+        summary = String(args.reason ?? 'Updated workout split via Coach');
+        const rawDays = Array.isArray(args.days)
+          ? (args.days as Array<{
+              day_of_week: number;
+              session_name: string;
+              session_type: 'lifting' | 'athletic' | 'active_rest' | 'full_rest';
+              notes?: string | null;
+              exercises?: Array<{
+                name: string;
+                quality?: 'power' | 'strength' | 'hypertrophy' | 'mobility';
+                target_sets?: number;
+                rep_min?: number;
+                rep_max?: number;
+                custom_increment_kg?: number | null;
+                current_working_weight_kg?: number;
+              }>;
+            }>)
+          : [];
+        const rawChanges = Array.isArray(args.changes)
+          ? (args.changes as Array<Record<string, unknown>>)
+          : [];
+        const defaultDow = typeof args.day_of_week === 'number' ? args.day_of_week : 1;
+
+        persistSnapshot((prev) => {
+          let nextDays = [...prev.workoutDays];
+          let nextExercises = [...prev.workoutExercises];
+
+          if (rawDays.length > 0) {
+            const incomingByDow = new Map(rawDays.map((d) => [d.day_of_week, d]));
+            nextDays = nextDays.map((existingDay) => {
+              const rep = incomingByDow.get(existingDay.day_of_week);
+              return rep
+                ? {
+                    ...existingDay,
+                    session_name: rep.session_name,
+                    session_type: rep.session_type,
+                    notes: rep.notes ?? existingDay.notes,
+                  }
+                : existingDay;
+            });
+
+            const replacedDayIds = new Set(
+              nextDays.filter((d) => incomingByDow.has(d.day_of_week)).map((d) => d.id)
+            );
+            nextExercises = nextExercises.filter((ex) => !replacedDayIds.has(ex.workout_day_id));
+
+            for (const d of rawDays) {
+              const targetDay = nextDays.find((nd) => nd.day_of_week === d.day_of_week);
+              if (!targetDay) continue;
+              const mapped = orderExercisesByQuality(
+                (d.exercises ?? []).map((ex, idx) => ({
+                  id: crypto.randomUUID(),
+                  user_id: prev.userId,
+                  workout_day_id: targetDay.id,
+                  name: ex.name,
+                  quality: ex.quality ?? inferExerciseQuality(ex.name),
+                  target_sets: ex.target_sets ?? 3,
+                  rep_min: ex.rep_min ?? 8,
+                  rep_max: ex.rep_max ?? 12,
+                  rep_unit: 'reps',
+                  custom_increment_kg: ex.custom_increment_kg ?? null,
+                  current_working_weight_kg: ex.current_working_weight_kg ?? 0,
+                  rest_seconds: suggestRestSeconds(ex.name),
+                  form_cue: null,
+                  sort_order: idx + 1,
+                  is_active: true,
+                }))
+              );
+              nextExercises.push(...mapped);
+              const prep = buildSessionPrepAndCooldown(targetDay, mapped, prev.preferences.weight_unit);
+              targetDay.warmup_blocks = prep.warmup;
+              targetDay.cooldown_blocks = prep.cooldown;
+            }
+          }
+
+          if (rawChanges.length > 0) {
+            for (const ch of rawChanges) {
+              const action = String(ch.action ?? 'update');
+              const matchLower = String(ch.name ?? '').toLowerCase();
+              const targetDow = typeof ch.day_of_week === 'number' ? ch.day_of_week : defaultDow;
+              const targetDay = nextDays.find((d) => d.day_of_week === targetDow) ?? nextDays[0];
+
+              if (action === 'remove') {
+                nextExercises = nextExercises.filter(
+                  (e) =>
+                    !(
+                      e.name.toLowerCase().includes(matchLower) &&
+                      (ch.day_of_week === undefined || e.workout_day_id === targetDay?.id)
+                    )
+                );
+              } else if (action === 'add' && targetDay) {
+                const name = String(ch.new_name ?? ch.name ?? 'Exercise');
+                const quality = (ch.quality as WorkoutExercise['quality']) ?? inferExerciseQuality(name);
+                nextExercises.push({
+                  id: crypto.randomUUID(),
+                  user_id: prev.userId,
+                  workout_day_id: targetDay.id,
+                  name,
+                  quality,
+                  target_sets: Number(ch.target_sets ?? 3),
+                  rep_min: Number(ch.rep_min ?? 8),
+                  rep_max: Number(ch.rep_max ?? 12),
+                  rep_unit: String(ch.rep_unit ?? 'reps'),
+                  custom_increment_kg: ch.custom_increment_kg != null ? Number(ch.custom_increment_kg) : 2.5,
+                  current_working_weight_kg: Number(ch.current_working_weight_kg ?? 0),
+                  rest_seconds: Number(ch.rest_seconds ?? suggestRestSeconds(name)),
+                  form_cue: ch.form_cue ? String(ch.form_cue) : null,
+                  sort_order: nextExercises.length + 1,
+                  is_active: true,
+                });
+              } else {
+                nextExercises = nextExercises.map((e) => {
+                  const matches =
+                    e.name.toLowerCase().includes(matchLower) &&
+                    (ch.day_of_week === undefined || e.workout_day_id === targetDay?.id);
+                  if (!matches) return e;
+                  const nextName = ch.new_name ? String(ch.new_name) : e.name;
+                  return {
+                    ...e,
+                    name: nextName,
+                    quality: (ch.quality as WorkoutExercise['quality']) ?? inferExerciseQuality(nextName),
+                    target_sets: ch.target_sets != null ? Number(ch.target_sets) : e.target_sets,
+                    rep_min: ch.rep_min != null ? Number(ch.rep_min) : e.rep_min,
+                    rep_max: ch.rep_max != null ? Number(ch.rep_max) : e.rep_max,
+                    current_working_weight_kg:
+                      ch.current_working_weight_kg != null
+                        ? Number(ch.current_working_weight_kg)
+                        : e.current_working_weight_kg,
+                    rest_seconds: ch.rest_seconds != null ? Number(ch.rest_seconds) : suggestRestSeconds(nextName),
+                    form_cue: ch.form_cue ? String(ch.form_cue) : e.form_cue,
+                  };
+                });
+              }
+            }
+          }
+
+          return {
+            ...prev,
+            workoutDays: nextDays,
+            workoutExercises: nextExercises,
+          };
+        });
+      }
+
+      const afterSnapshot = {
+        biometrics: snapshotRef.current.biometrics[0],
+        budgetItems: snapshotRef.current.budgetItems,
+        budgetSettings: snapshotRef.current.budgetSettings,
+        gearItems: snapshotRef.current.gearItems,
+        workoutDays: snapshotRef.current.workoutDays,
+        workoutExercises: snapshotRef.current.workoutExercises,
+        preferences: snapshotRef.current.preferences,
+      };
+
+      const auditEntry: AiAuditLogEntry = {
+        id: `audit-${crypto.randomUUID().slice(0, 6)}`,
+        user_id: curr.userId,
+        tool_name: toolName,
+        execution_mode: mode,
+        summary,
+        payload_args: args,
+        before_snapshot: beforeSnapshot,
+        after_snapshot: afterSnapshot,
+        reverted_at: null,
+        created_at: new Date().toISOString(),
+      };
+
+      persistSnapshot((prev) => ({
+        ...prev,
+        aiAuditLog: [auditEntry, ...prev.aiAuditLog],
+      }));
+
+      return auditEntry;
+    },
+    [persistSnapshot, addExtraFoodLog, clockBiometrics]
+  );
+
+  const sendCoachPrompt = useCallback(
+    async (
+      message: string,
+      onSentenceOrOptions?:
+        | ((sentence: string) => void)
+        | { onSentence?: (sentence: string) => void; images?: ChatAttachedImageInput[] }
+    ) => {
+      const trimmed = message.trim();
+      if (!trimmed) return;
+      const onSentence =
+        typeof onSentenceOrOptions === 'function'
+          ? onSentenceOrOptions
+          : onSentenceOrOptions?.onSentence;
+      const images =
+        typeof onSentenceOrOptions === 'object' ? onSentenceOrOptions?.images : undefined;
+      const curr = snapshotRef.current;
+
+      const userMsg: AiChatMessage = {
+        id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+        role: 'user',
+        content: trimmed,
+        attached_images: images?.map((img) => ({
+          name: img.name,
+          dataUrl: img.dataUrl,
+          sizeKb: img.sizeKb,
+        })),
+        created_at: new Date().toISOString(),
+      };
+      const assistantMsgId = `msg-${crypto.randomUUID().slice(0, 8)}`;
+
+      const history = curr.aiMessages
+        .filter((m) => m.role === 'user' || m.role === 'assistant')
+        .slice(-6)
+        .map((m) => ({ role: m.role, content: m.content }));
+
+      const leanContext = buildLeanCoachContext(curr, todayScore, todayNutrition, budgetTotals);
+
+      persistSnapshot((prev) => ({
+        ...prev,
+        aiMessages: [...prev.aiMessages, userMsg],
+      }));
+
+      const upsertAssistantMessage = (patch: Partial<AiChatMessage> & { content: string }) => {
+        persistSnapshot((prev) => {
+          const exists = prev.aiMessages.some((m) => m.id === assistantMsgId);
+          if (exists) {
+            return {
+              ...prev,
+              aiMessages: prev.aiMessages.map((m) =>
+                m.id === assistantMsgId ? { ...m, ...patch } : m
+              ),
+            };
+          }
+          return {
+            ...prev,
+            aiMessages: [
+              ...prev.aiMessages,
+              {
+                id: assistantMsgId,
+                role: 'assistant',
+                created_at: new Date().toISOString(),
+                ...patch,
+              },
+            ],
+          };
+        });
+      };
+
+      setCoachBusy(true);
+      try {
+        const res = await fetch('/api/coach/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: trimmed,
+            images: images?.map((img) => ({
+              mimeType: img.mimeType,
+              dataBase64: img.dataBase64,
+              label: img.name,
+            })),
+            history,
+            contextSnapshot: leanContext,
+            stream: true,
+          }),
+        });
+
+        const contentType = res.headers.get('content-type') ?? '';
+        let finalReply: CoachReplyPayload | null = null;
+        let streamedText = '';
+        let sentenceBuffer = '';
+        let emittedSentenceCount = 0;
+
+        const emitSentence = (sentence: string) => {
+          if (!onSentence) return;
+          const clean = sentence.trim();
+          if (!clean) return;
+          emittedSentenceCount += 1;
+          onSentence(clean);
+        };
+
+        if (contentType.includes('application/json') || !res.body) {
+          const data = await res.json();
+          if (!res.ok || !data?.ok) {
+            throw new Error(data?.error || `Coach error (HTTP ${res.status})`);
+          }
+          if (data.data) {
+            finalReply = data.data as CoachReplyPayload;
+          }
+        } else {
+          if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            throw new Error(errText || `Coach stream failed (HTTP ${res.status})`);
+          }
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+
+          const processLine = (rawLine: string) => {
+            const line = rawLine.trim();
+            if (!line) return;
+            let ev: {
+              type?: string;
+              text?: string;
+              error?: string;
+              replyText?: string;
+              proposedActions?: ProposedCoachAction[];
+              autoAppliedAudits?: AiAuditLogEntry[];
+              executedLocalTools?: Array<{ tool_name: string; args: Record<string, unknown> }>;
+            };
+            try {
+              ev = JSON.parse(line);
+            } catch {
+              return;
+            }
+            if (ev.type === 'delta' && typeof ev.text === 'string') {
+              streamedText += ev.text;
+              upsertAssistantMessage({ content: streamedText });
+              if (onSentence) {
+                sentenceBuffer += ev.text;
+                const { sentences, remainder } = extractCompletedSentences(sentenceBuffer);
+                sentenceBuffer = remainder;
+                for (const s of sentences) {
+                  emitSentence(s);
+                }
+              }
+            } else if (ev.type === 'done') {
+              if (onSentence && sentenceBuffer.trim()) {
+                emitSentence(sentenceBuffer);
+                sentenceBuffer = '';
+              }
+              finalReply = {
+                replyText: ev.replyText ?? streamedText,
+                proposedActions: ev.proposedActions,
+                autoAppliedAudits: ev.autoAppliedAudits,
+                executedLocalTools: ev.executedLocalTools,
+              };
+            } else if (ev.type === 'error') {
+              throw new Error(ev.error || 'Coach stream error.');
+            }
+          };
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+            for (const line of lines) {
+              processLine(line);
+            }
+          }
+          if (buffer.trim()) {
+            processLine(buffer);
+          }
+          if (onSentence && sentenceBuffer.trim()) {
+            emitSentence(sentenceBuffer);
+            sentenceBuffer = '';
+          }
+        }
+
+        const replyText = finalReply?.replyText || streamedText;
+        if (replyText) {
+          const appliedIds: string[] = [];
+          if (
+            finalReply?.executedLocalTools?.length &&
+            snapshotRef.current.preferences.ai_autonomy_mode === 'autopilot'
+          ) {
+            for (const t of finalReply.executedLocalTools) {
+              const entry = applyLocalCoachTool(t.tool_name, t.args, 'autopilot');
+              appliedIds.push(entry.id);
+            }
+          }
+
+          upsertAssistantMessage({
+            content: replyText,
+            proposed_actions: finalReply?.proposedActions ?? null,
+            applied_audit_ids: [
+              ...(finalReply?.autoAppliedAudits?.map((a) => a.id) ?? []),
+              ...appliedIds,
+            ],
+          });
+
+          if (finalReply?.autoAppliedAudits?.length) {
+            persistSnapshot((prev) => {
+              let next: AppSnapshot = {
+                ...prev,
+                aiAuditLog: [...(finalReply?.autoAppliedAudits ?? []), ...prev.aiAuditLog],
+              };
+              for (const audit of finalReply?.autoAppliedAudits ?? []) {
+                const after = (audit.after_snapshot ?? {}) as Record<string, unknown>;
+                if (after.biometrics && typeof after.biometrics === 'object') {
+                  const bio = after.biometrics as AthleteBiometrics;
+                  next = {
+                    ...next,
+                    biometrics: [bio, ...next.biometrics.slice(1)],
+                    habits: next.habits.map((h) =>
+                      h.habit_type === 'calorie_auto'
+                        ? { ...h, title: `Surplus ~${bio.daily_calorie_target.toLocaleString()} kcal`, target_numeric: bio.daily_calorie_target }
+                        : h.habit_type === 'protein_auto'
+                          ? { ...h, title: `Protein ~${bio.daily_protein_target_g}g+`, target_numeric: bio.daily_protein_target_g }
+                          : h
+                    ),
+                  };
+                }
+                if (Array.isArray(after.budgetItems)) {
+                  next = { ...next, budgetItems: after.budgetItems as BudgetItem[] };
+                }
+                if (Array.isArray(after.gearItems)) {
+                  next = { ...next, gearItems: after.gearItems as typeof next.gearItems };
+                }
+                if (typeof after.coach_memory === 'string') {
+                  next = { ...next, preferences: { ...next.preferences, coach_memory: after.coach_memory } };
+                }
+                if (after.extraFoodLog && typeof after.extraFoodLog === 'object') {
+                  next = {
+                    ...next,
+                    extraFoodLogs: [after.extraFoodLog as typeof next.extraFoodLogs[number], ...next.extraFoodLogs],
+                  };
+                }
+                const afterEx = Array.isArray(after.workout_exercises)
+                  ? (after.workout_exercises as WorkoutExercise[])
+                  : Array.isArray(after.workoutExercises)
+                    ? (after.workoutExercises as WorkoutExercise[])
+                    : null;
+                const afterDays = Array.isArray(after.workout_days)
+                  ? (after.workout_days as WorkoutDay[])
+                  : Array.isArray(after.workoutDays)
+                    ? (after.workoutDays as WorkoutDay[])
+                    : null;
+                if (afterEx) {
+                  const hydratedEx = orderExercisesByQuality(
+                    afterEx.map((ex) => ({ ...ex, quality: ex.quality ?? inferExerciseQuality(ex.name) }))
+                  );
+                  const baseDays = afterDays ?? next.workoutDays;
+                  const hydratedDays = baseDays.map((d) => {
+                    const dEx = hydratedEx.filter((ex) => ex.workout_day_id === d.id && ex.is_active);
+                    const prep = buildSessionPrepAndCooldown(d, dEx, next.preferences.weight_unit);
+                    return { ...d, warmup_blocks: prep.warmup, cooldown_blocks: prep.cooldown };
+                  });
+                  next = { ...next, workoutDays: hydratedDays, workoutExercises: hydratedEx };
+                }
+              }
+              return next;
+            });
+          }
+
+          if (onSentence) {
+            if (emittedSentenceCount === 0) {
+              emitSentence(replyText);
+            }
+          } else {
+            void playCoachVoiceReply(replyText, snapshotRef.current.preferences);
+          }
+        }
+      } catch (err) {
+        const errMessage =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Coach connection interrupted. Check network or Gemini API key.';
+        upsertAssistantMessage({ content: errMessage });
+      } finally {
+        setCoachBusy(false);
+      }
+    },
+    [persistSnapshot, todayScore, todayNutrition, budgetTotals, applyLocalCoachTool]
+  );
+
+  const confirmCoachAction = useCallback(
+    async (messageId: string, action: ProposedCoachAction) => {
+      const auditEntry = applyLocalCoachTool(action.tool_name, action.args, 'confirm_first');
+      persistSnapshot((prev) => ({
+        ...prev,
+        aiMessages: prev.aiMessages.map((m) =>
+          m.id === messageId
+            ? {
+                ...m,
+                proposed_actions: (m.proposed_actions ?? []).filter(
+                  (a) => a.proposal_id !== action.proposal_id
+                ),
+                applied_audit_ids: [...(m.applied_audit_ids ?? []), auditEntry.id],
+              }
+            : m
+        ),
+      }));
+      if (snapshotRef.current.authenticated) {
+        const res = await fetch(`/api/coach/actions/${action.proposal_id}/confirm`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(action),
+        }).catch(() => null);
+        const json = res ? await res.json().catch(() => null) : null;
+        if (res?.ok && json?.ok && json.data) {
+          const realAudit = json.data as AiAuditLogEntry;
+          const after = (realAudit.after_snapshot ?? {}) as Record<string, unknown>;
+          persistSnapshot((prev) => {
+            let next: AppSnapshot = {
+              ...prev,
+              aiMessages: prev.aiMessages.map((m) =>
+                m.id === messageId
+                  ? {
+                      ...m,
+                      applied_audit_ids: (m.applied_audit_ids ?? []).map((id) =>
+                        id === auditEntry.id ? realAudit.id : id
+                      ),
+                    }
+                  : m
+              ),
+              aiAuditLog: prev.aiAuditLog.map((a) => (a.id === auditEntry.id ? realAudit : a)),
+            };
+            if (Array.isArray(after.budgetItems)) {
+              next = { ...next, budgetItems: after.budgetItems as BudgetItem[] };
+            }
+            const afterEx = Array.isArray(after.workout_exercises)
+              ? (after.workout_exercises as WorkoutExercise[])
+              : Array.isArray(after.workoutExercises)
+                ? (after.workoutExercises as WorkoutExercise[])
+                : null;
+            const afterDays = Array.isArray(after.workout_days)
+              ? (after.workout_days as WorkoutDay[])
+              : Array.isArray(after.workoutDays)
+                ? (after.workoutDays as WorkoutDay[])
+                : null;
+            if (afterEx) {
+              const hydratedEx = orderExercisesByQuality(
+                afterEx.map((ex) => ({ ...ex, quality: ex.quality ?? inferExerciseQuality(ex.name) }))
+              );
+              const baseDays = afterDays ?? next.workoutDays;
+              const hydratedDays = baseDays.map((d) => {
+                const dEx = hydratedEx.filter((ex) => ex.workout_day_id === d.id && ex.is_active);
+                const prep = buildSessionPrepAndCooldown(d, dEx, next.preferences.weight_unit);
+                return { ...d, warmup_blocks: prep.warmup, cooldown_blocks: prep.cooldown };
+              });
+              next = { ...next, workoutDays: hydratedDays, workoutExercises: hydratedEx };
+            }
+            return next;
+          });
+        }
+      }
+    },
+    [applyLocalCoachTool, persistSnapshot]
+  );
+
+  const dismissCoachAction = useCallback(
+    (messageId: string, proposalId: string) => {
+      persistSnapshot((prev) => ({
+        ...prev,
+        aiMessages: prev.aiMessages.map((m) =>
+          m.id === messageId
+            ? {
+                ...m,
+                proposed_actions: (m.proposed_actions ?? []).filter(
+                  (a) => a.proposal_id !== proposalId
+                ),
+              }
+            : m
+        ),
+      }));
+    },
+    [persistSnapshot]
+  );
+
+  const undoCoachAudit = useCallback(
+    async (auditId: string) => {
+      const entry = snapshotRef.current.aiAuditLog.find((a) => a.id === auditId);
+      if (!entry || entry.reverted_at) return;
+
+      const snap = entry.before_snapshot as {
+        biometrics?: AthleteBiometrics;
+        budgetItems?: BudgetItem[];
+        budgetSettings?: BudgetSettings;
+        gearItems?: typeof snapshotRef.current.gearItems;
+        workoutDays?: typeof snapshotRef.current.workoutDays;
+        workoutExercises?: WorkoutExercise[];
+        preferences?: UserPreferences;
+      };
+
+      persistSnapshot((prev) => ({
+        ...prev,
+        biometrics: snap.biometrics
+          ? [snap.biometrics, ...prev.biometrics.slice(1)]
+          : prev.biometrics,
+        budgetItems: snap.budgetItems ?? prev.budgetItems,
+        budgetSettings: snap.budgetSettings ?? prev.budgetSettings,
+        gearItems: snap.gearItems ?? prev.gearItems,
+        workoutDays: snap.workoutDays ?? prev.workoutDays,
+        workoutExercises: snap.workoutExercises ?? prev.workoutExercises,
+        preferences: snap.preferences
+          ? { ...prev.preferences, coach_memory: snap.preferences.coach_memory }
+          : prev.preferences,
+        aiAuditLog: prev.aiAuditLog.map((a) =>
+          a.id === auditId ? { ...a, reverted_at: new Date().toISOString() } : a
+        ),
+      }));
+
+      if (snapshotRef.current.authenticated) {
+        await fetch(`/api/coach/actions/${auditId}/undo`, { method: 'POST' }).catch(() => {});
+        if (
+          entry.tool_name === 'apply_equipment_plan' ||
+          entry.tool_name === 'apply_deload_week' ||
+          entry.tool_name === 'auto_regenerate_plan'
+        ) {
+          await runBootstrap();
+        }
+      }
+      setLastAutoRegenNotice((prev) => (prev?.auditId === auditId ? null : prev));
+    },
+    [persistSnapshot, runBootstrap]
+  );
+
+  const completeTour = useCallback(async () => {
+    setTourOpen(false);
+    const uid = snapshotRef.current.userId;
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(`leanbulk_tour_seen_${uid}`, 'true');
+    }
+    persistSnapshot((prev) => ({ ...prev, tourCompleted: true }));
+    await dispatchServerMutation('/api/settings', 'POST', {
+      type: 'tour_completed',
+      completed: true,
+    });
+  }, [persistSnapshot, dispatchServerMutation]);
+
+  const replayTour = useCallback(() => {
+    setTourOpen(true);
+  }, []);
+
+  const closeLevelUpModal = useCallback(
+    () => setCelebrations((prev) => ({ ...prev, levelUpModalOpen: false })),
+    []
+  );
+  const openLevelUpPreview = useCallback(
+    () =>
+      setCelebrations((prev) => ({
+        ...prev,
+        levelUpTier: athleteTier.current,
+        levelUpModalOpen: true,
+      })),
+    [athleteTier.current]
+  );
+
+  const value = useMemo<AppDataContextValue>(
+    () => ({
+      snapshot,
+      loading,
+      syncError,
+      retryBootstrap: async () => {
+        await flushPendingDebouncedMutations(false);
+        mutatedKeysRef.current.clear();
+        await runBootstrap();
+      },
+      refreshBootstrap: async () => {
+        await flushPendingDebouncedMutations(false);
+        mutatedKeysRef.current.clear();
+        await runBootstrap();
+      },
+      tourOpen,
+      completeTour,
+      replayTour,
+      offlineQueueCount,
+      isOnline,
+      coachOpen,
+      setCoachOpen,
+      foodModalOpen,
+      setFoodModalOpen,
+      celebrations,
+      closeLevelUpModal,
+      openLevelUpPreview,
+      todayScore,
+      totalCumulativeXp,
+      athleteTier,
+      todayNutrition,
+      budgetTotals,
+      toggleHabit,
+      addWater,
+      setEnergyRating,
+      setDailyNote,
+      upsertHabit,
+      removeHabit,
+      updatePreferences,
+      updateExerciseConfig,
+      logWorkoutSet,
+      swapWorkoutExercise,
+      applyDeloadWeek,
+      finishWorkoutSession,
+      toggleMealBlock,
+      addMealBlock,
+      addExtraFoodLog,
+      deleteExtraFoodLog,
+      clockBiometrics,
+      logWeeklyWeighIn,
+      uploadProgressSnapshot,
+      deleteProgressSnapshot,
+      refreshPartnerPulse,
+      sendPartnerNudge,
+      lastNudgeError,
+      lastAutoRegenNotice,
+      dismissAutoRegenNotice,
+      triggerPlanRegeneration,
+      updateBudgetSettings,
+      upsertBudgetItem,
+      deleteBudgetItem,
+      toggleGearOwned,
+      toggleNotificationSchedule,
+      seedDefaultNotificationSchedules,
+      sendCoachPrompt,
+      sendCoachMessage: sendCoachPrompt,
+      confirmCoachAction,
+      dismissCoachAction,
+      undoCoachAudit,
+      coachBusy,
+    }),
+    [
+      snapshot,
+      loading,
+      syncError,
+      runBootstrap,
+      flushPendingDebouncedMutations,
+      tourOpen,
+      completeTour,
+      replayTour,
+      offlineQueueCount,
+      isOnline,
+      coachOpen,
+      foodModalOpen,
+      celebrations,
+      closeLevelUpModal,
+      openLevelUpPreview,
+      todayScore,
+      totalCumulativeXp,
+      athleteTier,
+      todayNutrition,
+      budgetTotals,
+      toggleHabit,
+      addWater,
+      setEnergyRating,
+      setDailyNote,
+      upsertHabit,
+      removeHabit,
+      updatePreferences,
+      updateExerciseConfig,
+      logWorkoutSet,
+      swapWorkoutExercise,
+      applyDeloadWeek,
+      finishWorkoutSession,
+      toggleMealBlock,
+      addMealBlock,
+      addExtraFoodLog,
+      deleteExtraFoodLog,
+      clockBiometrics,
+      logWeeklyWeighIn,
+      uploadProgressSnapshot,
+      deleteProgressSnapshot,
+      refreshPartnerPulse,
+      sendPartnerNudge,
+      lastNudgeError,
+      lastAutoRegenNotice,
+      dismissAutoRegenNotice,
+      triggerPlanRegeneration,
+      updateBudgetSettings,
+      upsertBudgetItem,
+      deleteBudgetItem,
+      toggleGearOwned,
+      toggleNotificationSchedule,
+      seedDefaultNotificationSchedules,
+      sendCoachPrompt,
+      confirmCoachAction,
+      dismissCoachAction,
+      undoCoachAudit,
+      coachBusy,
+    ]
+  );
+
+  return <AppDataContext.Provider value={value}>{children}</AppDataContext.Provider>;
+}
+
+export function useAppData() {
+  const ctx = useContext(AppDataContext);
+  if (!ctx) throw new Error('useAppData must be used inside AppDataProvider.');
+  return ctx;
+}

@@ -1,0 +1,101 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+  --bg-canvas: #F5F3EE;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #EDEAE2;
+  --border-ink: #1A1917;
+  --text-primary: #141413;
+  --text-muted: #5C5A54;
+  --accent-primary: #D9381E;
+  --accent-primary-fg: #FFFFFF;
+  --signal-success: #1C6E42;
+  --signal-warn: #B86B00;
+  --signal-danger: #C62828;
+  --shadow-hard: 3px 3px 0 #1A1917;
+  --shadow-pressed: 1px 1px 0 #1A1917;
+}
+
+.dark {
+  color-scheme: dark;
+  --bg-canvas: #121210;
+  --bg-surface: #1A1A17;
+  --bg-subtle: #24231F;
+  --border-ink: #3A3832;
+  --text-primary: #F2EFE9;
+  --text-muted: #A39F95;
+  --accent-primary: #FF5436;
+  --accent-primary-fg: #121210;
+  --signal-success: #34D399;
+  --signal-warn: #FBBF24;
+  --signal-danger: #F87171;
+  --shadow-hard: 3px 3px 0 #000000;
+  --shadow-pressed: 1px 1px 0 #000000;
+}
+
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+.editorial-border {
+  border: 1.5px solid var(--border-ink);
+}
+
+.editorial-card {
+  border: 1.5px solid var(--border-ink);
+  box-shadow: var(--shadow-hard);
+}
+
+.tactile-keycap {
+  border: 1.5px solid var(--border-ink);
+  box-shadow: var(--shadow-hard);
+  transition: transform 90ms cubic-bezier(0.2, 0, 0, 1), box-shadow 90ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.tactile-keycap:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: var(--shadow-pressed);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+}
+
+@keyframes wavePulse {
+  0%, 100% { transform: scaleY(0.35); }
+  50% { transform: scaleY(1); }
+}
+
+.wave-bar {
+  transform-origin: center;
+  animation: wavePulse 600ms ease-in-out infinite;
+}
+
+@keyframes scanSweep {
+  0% { transform: translateY(0%); }
+  50% { transform: translateY(calc(100% - 3px)); }
+  100% { transform: translateY(0%); }
+}
+
+.animate-scan-sweep {
+  animation: scanSweep 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wave-bar,
+  .tactile-keycap,
+  .animate-scan-sweep {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+.reduced-motion * {
+  animation-duration: 0.01ms !important;
+  transition-duration: 0.01ms !important;
+}

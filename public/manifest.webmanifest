@@ -1,0 +1,81 @@
+{
+  "id": "/",
+  "name": "LeanBulk OS - Athletic Performance Lab",
+  "short_name": "LeanBulk OS",
+  "description": "Private Swiss Editorial fitness tracker, daily check-in system, and live AI Performance Coach.",
+  "start_url": "/login",
+  "scope": "/",
+  "display": "standalone",
+  "prefer_related_applications": false,
+  "background_color": "#F5F3EE",
+  "theme_color": "#D9381E",
+  "orientation": "portrait-primary",
+  "categories": ["fitness", "health"],
+  "shortcuts": [
+    {
+      "name": "Log Food",
+      "short_name": "Log Food",
+      "description": "Log a meal, macro estimate, or fridge scan",
+      "url": "/fuel",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Start Workout",
+      "short_name": "Workout",
+      "description": "Open today's split and log sets",
+      "url": "/workout",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Ask Coach",
+      "short_name": "Ask Coach",
+      "description": "Open AI Performance Coach",
+      "url": "/?coach=1",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
+  ],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
