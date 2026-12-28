@@ -2,7 +2,7 @@ import { GoogleGenAI, type ThinkingConfig } from '@google/genai';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { decryptOptionalField } from '@/lib/crypto/aes-gcm';
 
-export const PRIMARY_GEMINI_MODEL = 'gemini-3.5-flash';
+export const PRIMARY_GEMINI_MODEL = 'gemini-flash-lite-latest';
 export const FALLBACK_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const HOURLY_AI_LIMIT = 30;
 
@@ -81,17 +81,80 @@ export async function checkAndIncrementAiRateLimit(
   return { allowed: true, remaining: HOURLY_AI_LIMIT - (currentCount + 1) };
 }
 
-function isRetryableModelError(err: unknown): boolean {
+export function isRetryableModelError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
   const lower = message.toLowerCase();
   return (
     message.includes('429') ||
+    message.includes('500') ||
+    message.includes('502') ||
     message.includes('503') ||
+    message.includes('504') ||
     message.includes('404') ||
     lower.includes('quota') ||
+    lower.includes('resource_exhausted') ||
     lower.includes('overloaded') ||
-    lower.includes('not found')
+    lower.includes('unavailable') ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('not found') ||
+    lower.includes('econnreset') ||
+    lower.includes('etimedout') ||
+    lower.includes('fetch failed')
   );
+}
+
+export function isRateLimitError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  const lower = message.toLowerCase();
+  return (
+    message.includes('429') ||
+    lower.includes('quota') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('rate limit')
+  );
+}
+
+export function formatGeminiErrorMessage(err: unknown): string {
+  if (isRateLimitError(err)) {
+    return 'AI Coach rate limit reached (429). Please wait a moment and tap Retry.';
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  const lower = message.toLowerCase();
+  if (lower.includes('503') || lower.includes('unavailable') || lower.includes('high demand') || lower.includes('overloaded')) {
+    return 'AI Coach model is temporarily busy (503). Tap Retry to resend.';
+  }
+  if (lower.includes('timeout') || lower.includes('timed out') || lower.includes('deadline_exceeded')) {
+    return 'AI Coach timed out waiting for a response. Tap Retry to resend.';
+  }
+  if (lower.includes('fetch failed') || lower.includes('econn') || lower.includes('network')) {
+    return 'Unable to reach AI Coach service right now. Tap Retry to try again.';
+  }
+  if (lower.includes('empty response')) {
+    return 'AI Coach returned an empty response. Tap Retry to try again.';
+  }
+  return message || 'AI Coach service error. Tap Retry to try again.';
+}
+
+export async function withGeminiTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs = 25000,
+  label = 'AI Coach request'
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s.`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function isThinkingConfigUnsupported(err: unknown): boolean {

@@ -90,6 +90,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: true, data: audit });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Action confirmation failed';
-    return NextResponse.json({ ok: false, error: msg }, { status: 500 });
+    const status = /validation/i.test(msg) ? 400 : 500;
+    return NextResponse.json({ ok: false, error: msg }, { status });
   }
 }

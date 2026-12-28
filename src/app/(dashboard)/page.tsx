@@ -546,7 +546,7 @@ export default function TodayPage() {
                                   ? { scale: [0.85, 1.12, 1] }
                                   : { scale: 1 }
                             }
-                            transition={{ type: 'spring', stiffness: 420, damping: 28 }}
+                            transition={{ type: 'tween', duration: 0.22, ease: 'easeOut' }}
                             className={`editorial-border w-6 h-6 rounded-sm shrink-0 flex items-center justify-center ${
                               checked
                                 ? 'bg-light-success text-light-on-success dark:bg-dark-success dark:text-dark-on-success'

@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   Brain,
   Camera,
@@ -204,6 +205,9 @@ export function CoachDrawer() {
     budgetTotals,
     updatePreferences,
     sendCoachPrompt,
+    retryCoachPrompt,
+    dismissCoachError,
+    coachErrorsByMsgId,
     confirmCoachAction,
     dismissCoachAction,
     undoCoachAudit,
@@ -236,15 +240,17 @@ export function CoachDrawer() {
   const holdModeRef = useRef<'idle' | 'holding' | 'tap' | 'stopping'>('idle');
   const liveTranscriptRef = useRef<string>('');
   const submittedVoiceRef = useRef<boolean>(false);
+  const dispatchLockRef = useRef<boolean>(false);
 
   useEffect(() => {
     setSpeaking(isCoachSpeaking());
     return subscribeCoachSpeechState(setSpeaking);
   }, []);
 
+  const coachErrorCount = Object.keys(coachErrorsByMsgId).length;
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [snapshot.aiMessages.length, coachBusy, equipScan]);
+  }, [snapshot.aiMessages.length, coachBusy, equipScan, coachErrorCount]);
 
   const savedMemory = snapshot.preferences.coach_memory ?? '';
   useEffect(() => {
@@ -311,33 +317,43 @@ export function CoachDrawer() {
   async function dispatchCoachMessage(
     text: string,
     initiatedByVoice: boolean,
-    imagesToSend?: ChatImageAttachment[]
-  ) {
+    imagesToSend?: ChatImageAttachment[],
+    onAccepted?: () => void
+  ): Promise<boolean> {
     const trimmed = text.trim();
     const attached = imagesToSend && imagesToSend.length > 0 ? imagesToSend : undefined;
     const finalText = trimmed || (attached ? 'Analyze these attached image(s) against my fitness plan.' : '');
-    if (!finalText || coachBusy) return;
+    if (!finalText || coachBusy || dispatchLockRef.current) return false;
 
-    const shouldStreamSpeech = initiatedByVoice || voiceLoop || ttsEnabled;
-    if (shouldStreamSpeech) {
-      stopCoachSpeech();
-      await sendCoachPrompt(finalText, {
-        images: attached,
-        onSentence: (sentence) => {
-          speakSentenceChunk(sentence, {
-            preset: activePreset,
-            rate: activeRate,
-            hdVoiceEnabled,
-          });
-        },
+    dispatchLockRef.current = true;
+    try {
+      const shouldStreamSpeech = initiatedByVoice || voiceLoop || ttsEnabled;
+      if (shouldStreamSpeech) {
+        stopCoachSpeech();
+        const ok = await sendCoachPrompt(finalText, {
+          images: attached,
+          onAccepted,
+          onSentence: (sentence) => {
+            speakSentenceChunk(sentence, {
+              preset: activePreset,
+              rate: activeRate,
+              hdVoiceEnabled,
+            });
+          },
+        });
+        flushSpeechQueue({
+          preset: activePreset,
+          rate: activeRate,
+          hdVoiceEnabled,
+        });
+        return ok;
+      }
+      return await sendCoachPrompt(finalText, {
+        ...(attached ? { images: attached } : {}),
+        onAccepted,
       });
-      flushSpeechQueue({
-        preset: activePreset,
-        rate: activeRate,
-        hdVoiceEnabled,
-      });
-    } else {
-      await sendCoachPrompt(finalText, attached ? { images: attached } : undefined);
+    } finally {
+      dispatchLockRef.current = false;
     }
   }
 
@@ -492,12 +508,13 @@ export function CoachDrawer() {
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if ((!input.trim() && chatImages.length === 0) || coachBusy) return;
+    if ((!input.trim() && chatImages.length === 0) || coachBusy || dispatchLockRef.current) return;
     const text = input;
     const pendingImages = chatImages;
-    setInput('');
-    setChatImages([]);
-    await dispatchCoachMessage(text, false, pendingImages);
+    await dispatchCoachMessage(text, false, pendingImages, () => {
+      setInput('');
+      setChatImages([]);
+    });
   }
 
   async function handleEquipmentFilesSelected(e: React.ChangeEvent<HTMLInputElement>) {
@@ -940,8 +957,9 @@ export function CoachDrawer() {
             <button
               key={chip.label}
               type="button"
+              disabled={coachBusy}
               onClick={() => void dispatchCoachMessage(chip.prompt, false)}
-              className="px-2 py-1 rounded-sm border border-light-border-ink/20 dark:border-dark-border-ink/35 bg-light-subtle/50 dark:bg-dark-subtle/50 font-mono text-label-sm text-left hover:bg-light-subtle dark:hover:bg-dark-subtle"
+              className="px-2 py-1 rounded-sm border border-light-border-ink/20 dark:border-dark-border-ink/35 bg-light-subtle/50 dark:bg-dark-subtle/50 font-mono text-label-sm text-left hover:bg-light-subtle dark:hover:bg-dark-subtle disabled:opacity-50"
             >
               {chip.label}
             </button>
@@ -1108,6 +1126,55 @@ export function CoachDrawer() {
                       {action.after_label}
                     </span>
                   </div>
+                  {action.preview && (
+                    <div
+                      aria-label="Workout plan approval diff"
+                      className="rounded-sm bg-light-subtle/75 dark:bg-dark-subtle/75 p-2.5 flex flex-col gap-2 text-[11px]"
+                    >
+                      <div className="flex items-center justify-between gap-2 font-mono uppercase">
+                        <span className="font-bold text-light-on-surface dark:text-dark-on-surface">
+                          {action.preview.split_label}
+                        </span>
+                        {action.preview.history_preserved && (
+                          <span className="text-light-success dark:text-dark-success">
+                            HISTORY KEPT
+                          </span>
+                        )}
+                      </div>
+                      {action.preview.changes.length > 0 && (
+                        <ul className="font-body text-[12px] flex flex-col gap-0.5 text-light-on-surface dark:text-dark-on-surface">
+                          {action.preview.changes.map((line, lIdx) => (
+                            <li key={lIdx}>{line}</li>
+                          ))}
+                        </ul>
+                      )}
+                      {action.preview.days_summary.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {action.preview.days_summary.map((ds) => (
+                            <span
+                              key={ds.day_of_week}
+                              className="editorial-border px-1.5 py-0.5 rounded-sm bg-light-surface dark:bg-dark-surface font-mono tabular-nums"
+                            >
+                              {ds.day_label}: {ds.exercise_count}ex • ~{ds.est_minutes}m
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap gap-1 pt-0.5 font-mono tabular-nums uppercase">
+                        {Object.entries(action.preview.weekly_muscle_sets).map(([muscle, sets]) => (
+                          <span
+                            key={muscle}
+                            className="px-1.5 py-0.5 rounded-sm border border-light-border-ink/20 dark:border-dark-border-ink/35 bg-light-surface dark:bg-dark-surface"
+                          >
+                            {muscle}: {sets}s/wk
+                          </span>
+                        ))}
+                      </div>
+                      <span className="font-mono text-[10px] text-light-muted dark:text-dark-muted">
+                        {action.preview.effort_rule} • {action.preview.progression_rule}
+                      </span>
+                    </div>
+                  )}
                   <div className="flex items-center gap-2 pt-0.5">
                     <button
                       type="button"
@@ -1156,9 +1223,112 @@ export function CoachDrawer() {
                   </div>
                 );
               })}
+
+              {/* Error & Retry Card anchored to failed/interrupted prompt */}
+              {coachErrorsByMsgId[msg.id] && (
+                <div
+                  role="alert"
+                  className="editorial-border rounded-sm bg-light-danger/10 dark:bg-dark-danger/15 border-light-danger/45 dark:border-dark-danger/55 p-2.5 flex flex-col gap-2"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-light-danger dark:text-dark-danger mt-0.5" />
+                    <p className="font-body text-[13px] text-light-on-canvas dark:text-dark-on-canvas leading-snug">
+                      {coachErrorsByMsgId[msg.id].message}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={coachBusy}
+                      onClick={() =>
+                        void retryCoachPrompt({
+                          userMsgId: msg.id,
+                          prompt: coachErrorsByMsgId[msg.id].prompt,
+                        })
+                      }
+                      className="tactile-keycap px-2.5 py-1 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Retry
+                    </button>
+                    <button
+                      type="button"
+                      disabled={coachBusy}
+                      onClick={() => {
+                        const err = coachErrorsByMsgId[msg.id];
+                        if (!err) return;
+                        setInput(err.prompt);
+                        if (err.images?.length) {
+                          setChatImages(
+                            err.images.map((img, iIdx) => ({
+                              ...img,
+                              id: `cimg-${iIdx}-${Date.now()}`,
+                            }))
+                          );
+                        }
+                        dismissCoachError(msg.id);
+                      }}
+                      className="px-2.5 py-1 rounded-sm border border-light-border-ink/25 dark:border-dark-border-ink/40 bg-light-surface dark:bg-dark-surface font-mono text-label-sm uppercase"
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => dismissCoachError(msg.id)}
+                      aria-label="Dismiss coach error"
+                      className="ml-auto px-2 py-1 font-mono text-label-sm uppercase text-light-muted dark:text-dark-muted hover:text-light-on-canvas"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           );
         })}
+
+        {Object.values(coachErrorsByMsgId)
+          .filter((err) => !snapshot.aiMessages.some((m) => m.id === err.targetUserMsgId))
+          .map((err) => (
+            <div key={err.targetUserMsgId} className="py-2.5">
+              <div
+                role="alert"
+                className="editorial-border rounded-sm bg-light-danger/10 dark:bg-dark-danger/15 border-light-danger/45 dark:border-dark-danger/55 p-2.5 flex flex-col gap-2"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-light-danger dark:text-dark-danger mt-0.5" />
+                  <p className="font-body text-[13px] text-light-on-canvas dark:text-dark-on-canvas leading-snug">
+                    {err.message}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {err.code !== 'validation' && (
+                    <button
+                      type="button"
+                      disabled={coachBusy}
+                      onClick={() =>
+                        void retryCoachPrompt({
+                          userMsgId: err.targetUserMsgId,
+                          prompt: err.prompt,
+                        })
+                      }
+                      className="tactile-keycap px-2.5 py-1 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Retry
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => dismissCoachError(err.targetUserMsgId)}
+                    className="px-2.5 py-1 rounded-sm border border-light-border-ink/25 dark:border-dark-border-ink/40 bg-light-surface dark:bg-dark-surface font-mono text-label-sm uppercase"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            </div>
+          ))}
 
         {coachBusy && !isStreamingIntoLast && (
           <div className="py-2.5 px-2.5 flex items-center gap-2 font-mono text-label-sm uppercase text-light-muted dark:text-dark-muted">
@@ -1288,6 +1458,7 @@ export function CoachDrawer() {
           <input
             type="text"
             value={input}
+            maxLength={4000}
             onChange={(e) => setInput(e.target.value)}
             placeholder="Ask Coach, hold mic, or scan gear..."
             className="flex-1 min-w-0 h-10 px-2.5 rounded-sm border border-light-border-ink/25 dark:border-dark-border-ink/40 bg-light-subtle/60 dark:bg-dark-subtle/60 font-body text-body-md focus:outline-none focus:ring-2 focus:ring-light-primary dark:focus:ring-dark-primary"

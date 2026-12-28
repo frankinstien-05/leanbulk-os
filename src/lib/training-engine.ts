@@ -634,7 +634,7 @@ export function inferPrimaryMuscle(name: string): MuscleGroup {
   const exact = EXERCISE_CATALOG.find((c) => c.name.toLowerCase() === lower);
   if (exact) return exact.primaryMuscle;
 
-  if (lower.includes('bench') || lower.includes('chest') || lower.includes('push-up') || lower.includes('fly')) {
+  if (lower.includes('bench') || lower.includes('chest') || lower.includes('push-up') || lower.includes('fly') || /incline.*press|decline.*press|floor press/i.test(lower)) {
     return 'chest';
   }
   if (lower.includes('row') || lower.includes('pull-up') || lower.includes('lat') || lower.includes('slam')) {

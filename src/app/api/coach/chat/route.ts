@@ -1,27 +1,49 @@
 import type { Content, FunctionCall } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import {
   checkAndIncrementAiRateLimit,
+  FALLBACK_GEMINI_MODEL,
+  formatGeminiErrorMessage,
+  getLowLatencyConfig,
+  isRateLimitError,
+  isRetryableModelError,
+  PRIMARY_GEMINI_MODEL,
   resolveEnvGeminiApiKey,
   resolveGeminiApiKeyFromEncrypted,
   streamWithFallback,
+  withGeminiTimeout,
 } from '@/lib/gemini/client';
 import { buildCoachSystemPrompt, sanitizeCoachReplyText } from '@/lib/gemini/system-prompt';
 import {
   applyCoachServerMutation,
   buildProposedActionFromToolCall,
+  buildWorkoutPlanValidationDiagnostic,
   COACH_FUNCTION_DECLARATIONS,
   executeReadOnlyTool,
   normalizeUpdateWorkoutPlanArgs,
   READ_ONLY_TOOLS,
 } from '@/lib/gemini/tools';
+import { createDefaultSnapshot } from '@/lib/seed/default-snapshot';
 import { getAuthenticatedUser } from '@/lib/supabase/server';
-import type { AiAuditLogEntry, ProposedCoachAction } from '@/lib/types';
+import type {
+  AiAuditLogEntry,
+  ProposedCoachAction,
+  TrainingProfileMetadata,
+  WorkoutDay,
+  WorkoutExercise,
+} from '@/lib/types';
+import {
+  buildDeterministicPartialWorkoutEdit,
+  classifyAndEvaluateWorkoutRequest,
+  generateValidatedLeanBulkSplit,
+  type IntakeEvaluationResult,
+} from '@/lib/workout-plan-validator';
 
 const HistoryTurnSchema = z.object({
   role: z.enum(['user', 'assistant']),
-  content: z.string().min(1).max(2000),
+  content: z.string().max(4000),
 });
 
 const ChatImageSchema = z.object({
@@ -31,7 +53,7 @@ const ChatImageSchema = z.object({
 });
 
 const CoachChatSchema = z.object({
-  message: z.string().min(1).max(1000),
+  message: z.string().trim().min(1, 'Prompt cannot be empty.').max(4000, 'Prompt exceeds 4,000 character limit.'),
   images: z.array(ChatImageSchema).max(4).optional(),
   contextSnapshot: z.record(z.unknown()).optional(),
   stream: z.boolean().optional(),
@@ -43,7 +65,10 @@ function buildGeminiContents(
   currentMessage: string,
   images?: Array<{ mimeType: 'image/webp' | 'image/jpeg' | 'image/png'; dataBase64: string; label?: string }>
 ): Content[] {
-  const recent = (history ?? []).slice(-6);
+  const recent = (history ?? [])
+    .map((t) => ({ role: t.role, content: t.content.trim().slice(0, 2000) }))
+    .filter((t) => t.content.length > 0)
+    .slice(-6);
   const turns: Content[] = [];
 
   for (const turn of recent) {
@@ -201,30 +226,97 @@ function deterministicCoachFallback(
         'No Coach changes are queued or applied in this session yet.\n- Open Today, Workout Lab, Fuel, or Budget & Ledger to inspect your current numbers.';
     }
   } else if (
-    (lower.includes('workout') || lower.includes('split') || lower.includes('exercise') || lower.includes('swap') || lower.includes('bench') || lower.includes('squat')) &&
-    (lower.includes('change') || lower.includes('replace') || lower.includes('swap') || lower.includes('add') || lower.includes('update') || lower.includes('rebuild'))
+    /\b(progress|progression|trend|trends|next weight|next reps|suggest.*weight|how am i doing|lift history|logged weight|weight should i use)\b/i.test(
+      message
+    )
   ) {
-    const args = {
-      day_of_week: 1,
-      changes: [
-        {
-          action: 'swap',
-          name: 'Bench Press',
-          new_name: 'Incline Barbell Bench Press',
-          quality: 'strength',
-          target_sets: 3,
-          rep_min: 6,
-          rep_max: 8,
-        },
-      ],
-      reason: 'Updated Monday strength anchor to Incline Barbell Bench Press cleanly.',
-    };
-    replyText =
-      'Swapped Monday Bench Press to Incline Barbell Bench Press (3×6–8) to prioritize upper chest shelf strength.\n- Updated directly in your live Workout Lab split and saved to Postgres.\n- Power opener runs first so your CNS stays fresh before pressing.';
-    if (autonomyMode === 'autopilot') {
-      executedLocalTools.push({ tool_name: 'update_workout_plan', args });
+    const prog = contextSnapshot.workoutProgressSummary as
+      | {
+          hasLoggedHistory?: boolean;
+          totalLoggedSets?: number;
+          exercises?: Array<{
+            exerciseName: string;
+            latestDate: string;
+            latestTopWeightKg: number;
+            latestAvgReps: number;
+            trend: string;
+            suggestionReason: string;
+          }>;
+        }
+      | undefined;
+
+    if (!prog?.hasLoggedHistory || !prog.exercises?.length) {
+      replyText =
+        'No logged workout sets found yet — I will not guess your weights or trends.\n- Open Workout Lab, enter your working weight/reps, and mark completed sets Done.\n- Once at least 1 session is logged, ask me again for exact next weight and rep targets.';
     } else {
-      proposedActions.push(buildProposedActionFromToolCall('update_workout_plan', args, contextSnapshot));
+      const topLines = prog.exercises.slice(0, 3).map(
+        (ex) =>
+          `- ${ex.exerciseName} (${ex.trend}, ${ex.latestDate}): ${ex.suggestionReason}`
+      );
+      replyText = `Here is your logged progression trend (${prog.totalLoggedSets ?? 0} set(s) recorded — no plan auto-changes made):\n${topLines.join('\n')}`;
+    }
+  } else if (
+    (lower.includes('workout') ||
+      lower.includes('split') ||
+      lower.includes('exercise') ||
+      lower.includes('swap') ||
+      lower.includes('bench') ||
+      lower.includes('squat') ||
+      lower.includes('arm') ||
+      lower.includes('shorten') ||
+      lower.includes('plan'))
+  ) {
+    const prefs = (contextSnapshot.preferences as Record<string, unknown> | undefined) ?? {};
+    const fallbackSnap = createDefaultSnapshot('local-athlete-a');
+    const currentDays = Array.isArray(contextSnapshot.workoutDays)
+      ? (contextSnapshot.workoutDays as WorkoutDay[])
+      : fallbackSnap.workoutDays;
+    const currentExercises = Array.isArray(contextSnapshot.workoutExercises)
+      ? (contextSnapshot.workoutExercises as WorkoutExercise[])
+      : fallbackSnap.workoutExercises;
+
+    const intake = classifyAndEvaluateWorkoutRequest({
+      message,
+      trainingProfile: prefs.training_profile as TrainingProfileMetadata | undefined,
+      availableEquipment: Array.isArray(prefs.available_equipment)
+        ? (prefs.available_equipment as string[])
+        : undefined,
+      coachMemory: typeof contextSnapshot.coachMemory === 'string' ? contextSnapshot.coachMemory : undefined,
+    });
+
+    if (intake.isImpossible && intake.impossibleReason) {
+      replyText = intake.impossibleReason;
+    } else if (intake.intent === 'new_full_plan' && intake.missingFields.length > 0 && intake.missingPrompt) {
+      replyText = intake.missingPrompt;
+    } else if (intake.intent === 'new_full_plan' && intake.extracted.trainingDays) {
+      const args = generateValidatedLeanBulkSplit({
+        trainingDays: intake.extracted.trainingDays,
+        preferredWeekdays: intake.extracted.preferredWeekdays,
+        equipment: intake.extracted.equipment,
+        injuries: intake.extracted.injuries,
+        sessionLengthMinutes: intake.extracted.sessionLengthMinutes,
+        experienceLevel: intake.extracted.experienceLevel,
+      });
+      const proposal = buildProposedActionFromToolCall(
+        'update_workout_plan',
+        args as unknown as Record<string, unknown>,
+        { ...contextSnapshot, workoutDays: currentDays, workoutExercises: currentExercises }
+      );
+      proposedActions.push(proposal);
+      replyText = `Prepared a validated ${intake.extracted.trainingDays}-day Lean Bulk split below for your approval before saving.`;
+    } else {
+      const args = buildDeterministicPartialWorkoutEdit({
+        message,
+        currentDays,
+        currentExercises,
+      });
+      const proposal = buildProposedActionFromToolCall(
+        'update_workout_plan',
+        args as unknown as Record<string, unknown>,
+        { ...contextSnapshot, workoutDays: currentDays, workoutExercises: currentExercises }
+      );
+      proposedActions.push(proposal);
+      replyText = `${args.reason}\n- Review the changes in the approval card below before saving (with Undo).`;
     }
   } else if (lower.includes('banana') || lower.includes('ate') || lower.includes('log')) {
     const args = {
@@ -308,7 +400,8 @@ async function processFunctionCalls(
   functionCalls: FunctionCall[],
   autonomyMode: 'confirm_first' | 'autopilot',
   auth: Awaited<ReturnType<typeof getAuthenticatedUser>>,
-  contextSnapshot: Record<string, unknown>
+  contextSnapshot: Record<string, unknown>,
+  intakeIntent?: IntakeEvaluationResult['intent']
 ) {
   const proposedActions: ProposedCoachAction[] = [];
   const rawAutopilotTools: Array<{ tool_name: string; args: Record<string, unknown> }> = [];
@@ -318,10 +411,26 @@ async function processFunctionCalls(
   for (const call of functionCalls) {
     const name = call.name ?? '';
     const rawArgs = (call.args ?? {}) as Record<string, unknown>;
-    const args = name === 'update_workout_plan' ? normalizeUpdateWorkoutPlanArgs(rawArgs) : rawArgs;
+    const normalizedArgs =
+      name === 'update_workout_plan' ? normalizeUpdateWorkoutPlanArgs(rawArgs) : rawArgs;
+    const args =
+      name === 'update_workout_plan' && intakeIntent === 'partial_edit'
+        ? {
+            ...normalizedArgs,
+            operation_mode: 'patch_split',
+            training_days_per_week: undefined,
+          }
+        : name === 'update_workout_plan' && intakeIntent === 'new_full_plan'
+          ? {
+              ...normalizedArgs,
+              operation_mode: 'replace_split',
+            }
+          : normalizedArgs;
+    // Always route workout plan changes through explicit user approval before saving
+    const requiresUserApproval = name === 'update_workout_plan' || name === 'apply_equipment_plan';
     if (READ_ONLY_TOOLS.has(name)) {
       readCalls.push({ name, args });
-    } else if (autonomyMode === 'autopilot') {
+    } else if (autonomyMode === 'autopilot' && !requiresUserApproval) {
       rawAutopilotTools.push({ tool_name: name, args });
     } else {
       try {
@@ -374,7 +483,8 @@ export async function POST(req: Request) {
 
     const parsed = CoachChatSchema.safeParse(body);
     if (!parsed.success) {
-      return NextResponse.json({ ok: false, error: 'Invalid message' }, { status: 400 });
+      const issueMsg = parsed.error.issues[0]?.message || 'Invalid message';
+      return NextResponse.json({ ok: false, error: issueMsg }, { status: 400 });
     }
 
     const contextSnapshot = parsed.data.contextSnapshot ?? {};
@@ -433,23 +543,98 @@ export async function POST(req: Request) {
         prefsData?.encrypted_byok_gemini_key,
         auth.user.id
       );
-
-      // Persist user message non-blockingly so first token streams immediately
-      void Promise.resolve(
-        auth.supabase.from('ai_messages').insert({
-          user_id: auth.user.id,
-          role: 'user',
-          content: parsed.data.message,
-        })
-      ).catch(() => {});
     } else {
       apiKey = resolveEnvGeminiApiKey();
     }
 
-    const enrichedContext = coachMemory
+    const persistTurnToDb = (assistantReply: string, actions: ProposedCoachAction[]) => {
+      if (!auth) return;
+      void Promise.resolve(
+        auth.supabase.from('ai_messages').insert([
+          {
+            user_id: auth.user.id,
+            role: 'user',
+            content: parsed.data.message,
+          },
+          {
+            user_id: auth.user.id,
+            role: 'assistant',
+            content: assistantReply,
+            proposed_actions: actions.length > 0 ? actions : null,
+          },
+        ])
+      ).catch(() => {});
+    };
+
+    let enrichedContext: Record<string, unknown> = coachMemory
       ? { ...contextSnapshot, coachMemory }
-      : contextSnapshot;
+      : { ...contextSnapshot };
+
+    if (auth && (!Array.isArray(enrichedContext.workoutDays) || !Array.isArray(enrichedContext.workoutExercises))) {
+      const [{ data: dbDays }, { data: dbExercises }] = await Promise.all([
+        auth.supabase.from('workout_days').select('*').eq('user_id', auth.user.id).order('day_of_week'),
+        auth.supabase.from('workout_exercises').select('*').eq('user_id', auth.user.id).eq('is_active', true).order('sort_order'),
+      ]);
+      enrichedContext = {
+        ...enrichedContext,
+        workoutDays: dbDays ?? [],
+        workoutExercises: dbExercises ?? [],
+      };
+    }
+
     const wantsStream = parsed.data.stream === true;
+    const intakeEvaluation: IntakeEvaluationResult = classifyAndEvaluateWorkoutRequest({
+      message: parsed.data.message,
+      history: parsed.data.history,
+      trainingProfile: prefs.training_profile as TrainingProfileMetadata | undefined,
+      availableEquipment: Array.isArray(prefs.available_equipment)
+        ? (prefs.available_equipment as string[])
+        : undefined,
+      coachMemory,
+    });
+
+    // Enforce impossible request refusal & missing intake questions BEFORE calling Gemini generation
+    if (
+      intakeEvaluation.isImpossible ||
+      (intakeEvaluation.intent === 'new_full_plan' && intakeEvaluation.missingFields.length > 0)
+    ) {
+      const gateText = intakeEvaluation.isImpossible
+        ? intakeEvaluation.impossibleReason!
+        : intakeEvaluation.missingPrompt!;
+      persistTurnToDb(gateText, []);
+      if (wantsStream) {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(`${JSON.stringify({ type: 'delta', text: gateText })}\n`));
+            controller.enqueue(
+              encoder.encode(
+                `${JSON.stringify({
+                  type: 'done',
+                  replyText: gateText,
+                  proposedActions: [],
+                  executedLocalTools: [],
+                  autoAppliedAudits: [],
+                })}\n`
+              )
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/x-ndjson; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            'X-Accel-Buffering': 'no',
+          },
+        });
+      }
+      return NextResponse.json({
+        ok: true,
+        data: { replyText: gateText, proposedActions: [], executedLocalTools: [], autoAppliedAudits: [] },
+      });
+    }
 
     if (!apiKey) {
       const hasImages = (parsed.data.images?.length ?? 0) > 0;
@@ -470,6 +655,7 @@ export async function POST(req: Request) {
         executedLocalTools,
         autoAppliedAudits,
       };
+      persistTurnToDb(fallback.replyText, fallback.proposedActions);
 
       if (wantsStream) {
         const encoder = new TextEncoder();
@@ -522,50 +708,237 @@ export async function POST(req: Request) {
             controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
           };
 
-          try {
-            let replyText = '';
-            const collectedFunctionCalls: FunctionCall[] = [];
+          const ATTEMPT_TIMEOUT_MS = 18000;
 
-            const responseStream = await streamWithFallback(
-              apiKey,
-              async (ai, model, extraConfig) =>
-                ai.models.generateContentStream({
-                  model,
-                  contents,
-                  config: {
-                    systemInstruction,
-                    tools: [{ functionDeclarations: COACH_FUNCTION_DECLARATIONS }],
-                    ...extraConfig,
-                  },
-                })
+          const collectFromModel = async (
+            ai: GoogleGenAI,
+            model: string,
+            extraConfig: Record<string, unknown>,
+            onDelta: (t: string) => void
+          ) => {
+            let text = '';
+            const calls: FunctionCall[] = [];
+            const deadline = Date.now() + ATTEMPT_TIMEOUT_MS;
+            const remainingMs = () => Math.max(250, deadline - Date.now());
+
+            const responseStream = await withGeminiTimeout(
+              ai.models.generateContentStream({
+                model,
+                contents,
+                config: {
+                  systemInstruction,
+                  tools: [{ functionDeclarations: COACH_FUNCTION_DECLARATIONS }],
+                  ...extraConfig,
+                },
+              }),
+              remainingMs(),
+              'AI Coach stream'
             );
 
-            for await (const chunk of responseStream) {
-              if (chunk.functionCalls?.length) {
-                collectedFunctionCalls.push(...chunk.functionCalls);
+            const iterator = responseStream[Symbol.asyncIterator]();
+            try {
+              while (true) {
+                const rem = deadline - Date.now();
+                if (rem <= 0) {
+                  throw new Error(`AI Coach stream timed out after ${Math.round(ATTEMPT_TIMEOUT_MS / 1000)}s.`);
+                }
+                const next = await withGeminiTimeout(iterator.next(), rem, 'AI Coach stream');
+                if (next.done) break;
+                const chunk = next.value;
+                if (chunk.functionCalls?.length) {
+                  calls.push(...chunk.functionCalls);
+                }
+                const deltaText = chunk.text ?? '';
+                if (deltaText) {
+                  text += deltaText;
+                  onDelta(deltaText);
+                }
               }
-              const deltaText = chunk.text ?? '';
-              if (deltaText) {
-                replyText += deltaText;
-                emit({ type: 'delta', text: deltaText });
+            } finally {
+              void iterator.return?.(undefined).catch(() => {});
+            }
+            return { text, calls };
+          };
+
+          try {
+            const ai = new GoogleGenAI({ apiKey });
+            let replyText = '';
+            let collectedFunctionCalls: FunctionCall[] = [];
+            let emittedAnyDelta = false;
+
+            const emitDelta = (delta: string) => {
+              emittedAnyDelta = true;
+              emit({ type: 'delta', text: delta });
+            };
+
+            try {
+              const primaryRes = await collectFromModel(
+                ai,
+                PRIMARY_GEMINI_MODEL,
+                getLowLatencyConfig(PRIMARY_GEMINI_MODEL),
+                emitDelta
+              );
+              replyText = primaryRes.text;
+              collectedFunctionCalls = primaryRes.calls;
+
+              // If primary returned completely empty (0 text & 0 tool calls), retry fallback model
+              if (!replyText.trim() && collectedFunctionCalls.length === 0) {
+                const fallbackRes = await collectFromModel(
+                  ai,
+                  FALLBACK_GEMINI_MODEL,
+                  {},
+                  emitDelta
+                );
+                replyText = fallbackRes.text;
+                collectedFunctionCalls = fallbackRes.calls;
+              }
+            } catch (primaryErr) {
+              if (!emittedAnyDelta && isRetryableModelError(primaryErr)) {
+                const fallbackRes = await collectFromModel(
+                  ai,
+                  FALLBACK_GEMINI_MODEL,
+                  {},
+                  emitDelta
+                );
+                replyText = fallbackRes.text;
+                collectedFunctionCalls = fallbackRes.calls;
+              } else {
+                throw primaryErr;
               }
             }
 
-            const { proposedActions, executedLocalTools, autoAppliedAudits, readResults, toolErrors } =
+            let processed =
               collectedFunctionCalls.length > 0
                 ? await processFunctionCalls(
                     collectedFunctionCalls,
                     autonomyMode,
                     auth,
-                    enrichedContext
+                    enrichedContext,
+                    intakeEvaluation.intent
                   )
                 : {
+                    proposedActions: [] as ProposedCoachAction[],
+                    executedLocalTools: [] as Array<{ tool_name: string; args: Record<string, unknown> }>,
+                    autoAppliedAudits: [] as AiAuditLogEntry[],
+                    readResults: [] as Array<{ name: string; result: unknown }>,
+                    toolErrors: [] as string[],
+                  };
+
+            // Retry Gemini up to 4 times with full previous JSON draft + exact per-muscle diagnostics
+            const needsWorkoutToolRetry = () =>
+              processed.toolErrors.length > 0 ||
+              ((intakeEvaluation.intent === 'new_full_plan' || intakeEvaluation.intent === 'partial_edit') &&
+                processed.proposedActions.length === 0 &&
+                processed.readResults.length === 0 &&
+                collectedFunctionCalls.length === 0);
+
+            if (needsWorkoutToolRetry()) {
+              let retryContents: Content[] = [...contents];
+              for (let retryIdx = 0; retryIdx < 4 && needsWorkoutToolRetry(); retryIdx += 1) {
+                emit({ type: 'status', message: `Validating & refining plan (pass ${retryIdx + 2})...` });
+                const failureSummary =
+                  processed.toolErrors.length > 0
+                    ? processed.toolErrors.join(' ; ')
+                    : 'You did not call update_workout_plan.';
+                const lastWorkoutCall = collectedFunctionCalls.find(
+                  (c) => c.name === 'update_workout_plan'
+                );
+                const lastArgsForRetry =
+                  lastWorkoutCall?.args && intakeEvaluation.intent === 'partial_edit'
+                    ? {
+                        ...normalizeUpdateWorkoutPlanArgs(lastWorkoutCall.args as Record<string, unknown>),
+                        operation_mode: 'patch_split',
+                      }
+                    : lastWorkoutCall?.args;
+                const diagnostic = lastArgsForRetry
+                  ? buildWorkoutPlanValidationDiagnostic(
+                      lastArgsForRetry as Record<string, unknown>,
+                      enrichedContext
+                    )
+                  : '';
+                const compactDraftJson = lastWorkoutCall?.args
+                  ? JSON.stringify(lastWorkoutCall.args).slice(0, 16000)
+                  : '';
+                const targetDaysStr =
+                  intakeEvaluation.intent === 'new_full_plan' && intakeEvaluation.extracted.trainingDays
+                    ? `Target training days: ${intakeEvaluation.extracted.trainingDays}. `
+                    : '';
+                const targetLenStr =
+                  intakeEvaluation.intent === 'new_full_plan' && intakeEvaluation.extracted.sessionLengthMinutes
+                    ? `Session time cap: ${intakeEvaluation.extracted.sessionLengthMinutes} min. `
+                    : '';
+                const splitBlueprint =
+                  intakeEvaluation.intent === 'partial_edit'
+                    ? 'IMPORTANT PARTIAL EDIT RULE: Use operation_mode="patch_split" and ONLY edit the requested exercises/days via `changes` (do NOT regenerate or replace untouched days or deactivate existing exercise history).'
+                    : intakeEvaluation.extracted.trainingDays === 3
+                      ? 'Blueprint for 3-day Full Body: put 6 exercises/day across all 3 days (~45-58m). Each day: 1 Chest (3-4s), 1 Back (3-4s), 1 Shoulder (3-4s, mix OHP/Lateral Raise/Face Pull), 1 Quad (3-4s), 1 Hamstring (3-4s), 1 Arm (3-4s, alternate Bicep Curl/Tricep Pushdown across days -> 10-14/wk, NEVER double-up arms to 18!).'
+                      : intakeEvaluation.extracted.trainingDays === 4
+                        ? 'Blueprint for 4-day Upper/Lower: Mon Upper A, Tue Lower A, Thu Upper B, Fri Lower B. Each Upper (5-6 ex): 2 Chest (3s+3s=6 -> 12/wk), 2 Back (3s+3s=6 -> 12/wk), 1-2 Shoulders (5-6/day -> 10-12/wk), 1-2 Arms (5-6/day -> 10-12/wk). Each Lower (5 ex): 2 Quads (3s+3s -> 12/wk), 2 Hamstrings (3s+3s -> 12/wk), 1 Calf/Core (3s).'
+                        : intakeEvaluation.extracted.trainingDays === 5
+                          ? 'Blueprint for 5-day UL+PPL: Mon Upper, Tue Lower, Thu Push, Fri Pull, Sat Legs (each 5-6 ex). Limit Back to 3-4s on Upper + 2x3s on Pull (<=14/wk), Arms to 4-6s/upper-or-pull/push total (<=14/wk), Quads/Hamstrings 5-6s each on Lower & Legs (10-14/wk), Shoulders 10-14/wk (use Face Pull/Reverse Fly on Pull).'
+                          : intakeEvaluation.extracted.trainingDays === 6
+                            ? 'Blueprint for 6-day PPL x2: every Push/Pull/Legs day MUST have 5-6 exercises. Push days: 2 Chest (3s+3s) + 2 Shoulders (3s+2s) + 1 Triceps (3s). Pull days: EXACTLY 2 Back (3s+3s -> 12/wk total!) + 1 Face Pull or Reverse Fly (counts as shoulders!) + 1 Bicep Curl (3s) + 1 Hanging Leg Raise/Forearm (core/arm -> keep back<=16 and arms 10-16!). Legs days: 2 Quads (3s+3s) + 2 Hamstrings (3s+3s) + 1 Standing Calf Raise (3s).'
+                            : '';
+                const retryFeedback =
+                  `[CODE VALIDATION FAILED — PLAN NOT SAVED]: ${failureSummary}\n` +
+                  `${diagnostic ? `${diagnostic}\n` : ''}` +
+                  `${compactDraftJson ? `Previous draft you produced:\n${compactDraftJson}\n` : ''}` +
+                  `${targetDaysStr}${targetLenStr}${splitBlueprint ? `\n${splitBlueprint}` : ''}\n` +
+                  `Modify ONLY the flagged days/sets from your previous draft so every muscle marked OK stays unchanged and every LOW/HIGH/count error is fixed. CRITICAL: fix LOW sets by increasing target_sets (e.g. 2->3 or 3->4) on an existing exercise for that muscle rather than adding extra exercises that push a day past 8 exercises. Call update_workout_plan now.`;
+
+                retryContents = [
+                  ...contents,
+                  { role: 'user', parts: [{ text: retryFeedback }] },
+                ];
+
+                const retryModel = retryIdx % 2 === 0 ? PRIMARY_GEMINI_MODEL : FALLBACK_GEMINI_MODEL;
+                const retryRes = await withGeminiTimeout(
+                  ai.models.generateContent({
+                    model: retryModel,
+                    contents: retryContents,
+                    config: {
+                      systemInstruction,
+                      tools: [{ functionDeclarations: COACH_FUNCTION_DECLARATIONS }],
+                      temperature: 0.2,
+                      ...(retryModel === PRIMARY_GEMINI_MODEL ? getLowLatencyConfig(PRIMARY_GEMINI_MODEL) : {}),
+                    },
+                  }),
+                  16000,
+                  'AI Coach plan validation retry'
+                );
+
+                const retryCalls = retryRes.functionCalls ?? [];
+                collectedFunctionCalls = retryCalls;
+                if (retryCalls.length > 0) {
+                  processed = await processFunctionCalls(
+                    retryCalls,
+                    autonomyMode,
+                    auth,
+                    enrichedContext,
+                    intakeEvaluation.intent
+                  );
+                } else {
+                  processed = {
                     proposedActions: [],
                     executedLocalTools: [],
                     autoAppliedAudits: [],
                     readResults: [],
-                    toolErrors: [],
+                    toolErrors: ['AI Coach did not return a structured workout plan update.'],
                   };
+                }
+                if (retryRes.text?.trim() && processed.proposedActions.length > 0) {
+                  replyText = retryRes.text.trim();
+                }
+              }
+            }
+
+            if (processed.toolErrors.length > 0 && processed.proposedActions.length === 0) {
+              throw new Error(
+                `Workout plan validation failed and was not saved: ${processed.toolErrors[0]}`
+              );
+            }
+
+            const { proposedActions, executedLocalTools, autoAppliedAudits, readResults, toolErrors } = processed;
 
             if (
               readResults.length > 0 &&
@@ -573,36 +946,61 @@ export async function POST(req: Request) {
               executedLocalTools.length === 0 &&
               autoAppliedAudits.length === 0
             ) {
-              const followUpStream = await streamWithFallback(
-                apiKey,
-                async (ai, model, extraConfig) =>
-                  ai.models.generateContentStream({
-                    model,
-                    contents: [
-                      ...contents,
-                      {
-                        role: 'user',
-                        parts: [
-                          {
-                            text: `Tool Results:\n${JSON.stringify(readResults)}\nNow give your concise coaching verdict and 2-3 plain-English UI bullets (never output JSON, code blocks, or internal field names).`,
-                          },
-                        ],
-                      },
-                    ],
-                    config: { systemInstruction, ...extraConfig },
-                  })
+              const followDeadline = Date.now() + ATTEMPT_TIMEOUT_MS;
+              const followUpStream = await withGeminiTimeout(
+                streamWithFallback(
+                  apiKey,
+                  async (aiClient, model, extraConfig) =>
+                    aiClient.models.generateContentStream({
+                      model,
+                      contents: [
+                        ...contents,
+                        {
+                          role: 'user',
+                          parts: [
+                            {
+                              text: `Tool Results:\n${JSON.stringify(readResults)}\nNow give your concise coaching verdict and 2-3 plain-English UI bullets (never output JSON, code blocks, or internal field names).`,
+                            },
+                          ],
+                        },
+                      ],
+                      config: { systemInstruction, ...extraConfig },
+                    })
+                ),
+                Math.max(250, followDeadline - Date.now()),
+                'AI Coach follow-up stream'
               );
 
-              for await (const chunk of followUpStream) {
-                const deltaText = chunk.text ?? '';
-                if (deltaText) {
-                  replyText += deltaText;
-                  emit({ type: 'delta', text: deltaText });
+              const followIter = followUpStream[Symbol.asyncIterator]();
+              try {
+                while (true) {
+                  const rem = followDeadline - Date.now();
+                  if (rem <= 0) {
+                    throw new Error(`AI Coach follow-up stream timed out after ${Math.round(ATTEMPT_TIMEOUT_MS / 1000)}s.`);
+                  }
+                  const next = await withGeminiTimeout(followIter.next(), rem, 'AI Coach follow-up stream');
+                  if (next.done) break;
+                  const deltaText = next.value.text ?? '';
+                  if (deltaText) {
+                    replyText += deltaText;
+                    emit({ type: 'delta', text: deltaText });
+                  }
                 }
+              } finally {
+                void followIter.return?.(undefined).catch(() => {});
               }
             }
 
-            replyText = sanitizeCoachReplyText(replyText);
+            const hasToolOutput =
+              proposedActions.length > 0 ||
+              executedLocalTools.length > 0 ||
+              autoAppliedAudits.length > 0;
+
+            if (!replyText.trim() && !hasToolOutput && toolErrors.length === 0) {
+              throw new Error('AI Coach returned an empty response. Please retry.');
+            }
+
+            replyText = replyText.trim() ? sanitizeCoachReplyText(replyText) : '';
 
             if (autoAppliedAudits.length > 0 && /failed|not modified|rejected|validation/i.test(replyText)) {
               replyText = `Applied your workout update directly to Workout Lab:\n${autoAppliedAudits
@@ -615,26 +1013,18 @@ export async function POST(req: Request) {
             }
 
             if (!replyText.trim()) {
-              const defaultText =
-                proposedActions.length > 0
-                  ? 'Prepared a Confirm-First plan adjustment card below.'
-                  : executedLocalTools.length > 0 || autoAppliedAudits.length > 0
-                    ? 'Applied plan update directly to your live app tabs (1-click Undo ready).'
-                    : 'Telemetry reviewed.';
-              replyText = defaultText;
-              emit({ type: 'delta', text: defaultText });
+              if (proposedActions.length > 0) {
+                replyText = 'Prepared a Confirm-First plan adjustment card below.';
+                emit({ type: 'delta', text: replyText });
+              } else if (executedLocalTools.length > 0 || autoAppliedAudits.length > 0) {
+                replyText = 'Applied plan update directly to your live app tabs (1-click Undo ready).';
+                emit({ type: 'delta', text: replyText });
+              } else {
+                throw new Error('AI Coach returned an empty response. Please retry.');
+              }
             }
 
-            if (auth) {
-              void Promise.resolve(
-                auth.supabase.from('ai_messages').insert({
-                  user_id: auth.user.id,
-                  role: 'assistant',
-                  content: replyText,
-                  proposed_actions: proposedActions.length > 0 ? proposedActions : null,
-                })
-              ).catch(() => {});
-            }
+            persistTurnToDb(replyText, proposedActions);
 
             emit({
               type: 'done',
@@ -644,8 +1034,7 @@ export async function POST(req: Request) {
               autoAppliedAudits,
             });
           } catch (streamErr) {
-            const msg = streamErr instanceof Error ? streamErr.message : 'AI Coach stream error';
-            emit({ type: 'error', error: msg });
+            emit({ type: 'error', error: formatGeminiErrorMessage(streamErr) });
           } finally {
             controller.close();
           }
@@ -668,19 +1057,26 @@ export async function POST(req: Request) {
     let autoAppliedAudits: AiAuditLogEntry[] = [];
 
     const replyText = await streamWithFallback(apiKey, async (ai, model, extraConfig) => {
-      const response = await ai.models.generateContent({
-        model,
-        contents,
-        config: {
-          systemInstruction,
-          tools: [{ functionDeclarations: COACH_FUNCTION_DECLARATIONS }],
-          ...extraConfig,
-        },
-      });
+      const response = await withGeminiTimeout(
+        ai.models.generateContent({
+          model,
+          contents,
+          config: {
+            systemInstruction,
+            tools: [{ functionDeclarations: COACH_FUNCTION_DECLARATIONS }],
+            ...extraConfig,
+          },
+        }),
+        10500,
+        'AI Coach request'
+      );
 
       const functionCalls = response.functionCalls ?? [];
       if (functionCalls.length === 0) {
-        return response.text ?? 'Telemetry reviewed.';
+        if (!response.text || !response.text.trim()) {
+          throw new Error('AI Coach returned an empty response. Please retry.');
+        }
+        return response.text;
       }
 
       const processed = await processFunctionCalls(
@@ -699,30 +1095,43 @@ export async function POST(req: Request) {
         executedLocalTools.length === 0 &&
         autoAppliedAudits.length === 0
       ) {
-        const followUp = await ai.models.generateContent({
-          model,
-          contents: [
-            ...contents,
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: `Tool Results:\n${JSON.stringify(processed.readResults)}\nNow give your concise coaching verdict and 2-3 plain-English UI bullets (never output JSON, code blocks, or internal field names).`,
-                },
-              ],
-            },
-          ],
-          config: { systemInstruction, ...extraConfig },
-        });
-        return followUp.text ?? response.text ?? 'Reviewed your telemetry.';
+        const followUp = await withGeminiTimeout(
+          ai.models.generateContent({
+            model,
+            contents: [
+              ...contents,
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: `Tool Results:\n${JSON.stringify(processed.readResults)}\nNow give your concise coaching verdict and 2-3 plain-English UI bullets (never output JSON, code blocks, or internal field names).`,
+                  },
+                ],
+              },
+            ],
+            config: { systemInstruction, ...extraConfig },
+          }),
+          10500,
+          'AI Coach follow-up request'
+        );
+        const followText = followUp.text ?? response.text ?? '';
+        if (!followText.trim()) {
+          throw new Error('AI Coach returned an empty response. Please retry.');
+        }
+        return followText;
       }
 
-      return (
-        response.text ||
-        (proposedActions.length > 0
+      const fallbackActionText =
+        proposedActions.length > 0
           ? 'Prepared a Confirm-First plan adjustment card below.'
-          : 'Applied plan update in Autopilot mode (1-click Undo ready).')
-      );
+          : executedLocalTools.length > 0 || autoAppliedAudits.length > 0
+            ? 'Applied plan update in Autopilot mode (1-click Undo ready).'
+            : '';
+      const resolved = response.text?.trim() ? response.text : fallbackActionText;
+      if (!resolved.trim()) {
+        throw new Error('AI Coach returned an empty response. Please retry.');
+      }
+      return resolved;
     });
 
     let sanitizedReply = sanitizeCoachReplyText(replyText);
@@ -732,23 +1141,14 @@ export async function POST(req: Request) {
         .join('\n')}`;
     }
 
-    if (auth) {
-      void Promise.resolve(
-        auth.supabase.from('ai_messages').insert({
-          user_id: auth.user.id,
-          role: 'assistant',
-          content: sanitizedReply,
-          proposed_actions: proposedActions.length > 0 ? proposedActions : null,
-        })
-      ).catch(() => {});
-    }
+    persistTurnToDb(sanitizedReply, proposedActions);
 
     return NextResponse.json({
       ok: true,
       data: { replyText: sanitizedReply, proposedActions, executedLocalTools, autoAppliedAudits },
     });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'AI Coach error';
-    return NextResponse.json({ ok: false, error: msg }, { status: 500 });
+    const status = isRateLimitError(err) ? 429 : 500;
+    return NextResponse.json({ ok: false, error: formatGeminiErrorMessage(err) }, { status });
   }
 }

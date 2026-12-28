@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
 import {
   checkAndIncrementAiRateLimit,
+  resolveEnvGeminiApiKey,
   resolveGeminiApiKey,
 } from '@/lib/gemini/client';
-import { estimateFoodFromImage } from '@/lib/gemini/food-vision';
+import { estimateFoodFromImage, FoodAnalysisError } from '@/lib/gemini/food-vision';
 import { getAuthenticatedUser } from '@/lib/supabase/server';
 
 const MAX_IMAGE_BYTES = 512 * 1024; // 512 KB hard server limit
@@ -61,34 +62,44 @@ export async function POST(req: Request) {
     }
 
     const auth = await getAuthenticatedUser().catch(() => null);
-    let storageImagePath: string | null = null;
+    let apiKey: string | null = null;
 
     if (auth) {
-      const rate = await checkAndIncrementAiRateLimit(auth.supabase, auth.user.id);
+      const [rate, resolvedKey] = await Promise.all([
+        checkAndIncrementAiRateLimit(auth.supabase, auth.user.id),
+        resolveGeminiApiKey(auth.supabase, auth.user.id),
+      ]);
       if (!rate.allowed) {
         return NextResponse.json(
           { ok: false, error: 'Hourly AI quota reached (30/hr).' },
           { status: 429 }
         );
       }
-
-      const ext = detectedMime === 'image/webp' ? 'webp' : detectedMime === 'image/png' ? 'png' : 'jpg';
-      const objectPath = `${auth.user.id}/${crypto.randomUUID()}.${ext}`;
-      const { error: uploadError } = await auth.supabase.storage
-        .from('meal-photos')
-        .upload(objectPath, bytes, { contentType: detectedMime, upsert: false });
-
-      if (!uploadError) {
-        storageImagePath = objectPath;
-      }
+      apiKey = resolvedKey;
+    } else {
+      apiKey = resolveEnvGeminiApiKey();
     }
 
-    const apiKey = await resolveGeminiApiKey(auth?.supabase, auth?.user.id);
-    const estimation = await estimateFoodFromImage(bytes, detectedMime, hint, apiKey, {
-      mode,
-      remainingKcal,
-      remainingProteinG,
-    });
+    const ext = detectedMime === 'image/webp' ? 'webp' : detectedMime === 'image/png' ? 'png' : 'jpg';
+    const objectPath = auth ? `${auth.user.id}/${crypto.randomUUID()}.${ext}` : null;
+
+    const uploadPromise: Promise<string | null> =
+      auth && objectPath
+        ? auth.supabase.storage
+            .from('meal-photos')
+            .upload(objectPath, bytes, { contentType: detectedMime, upsert: false })
+            .then(({ error }) => (error ? null : objectPath))
+            .catch(() => null)
+        : Promise.resolve(null);
+
+    const [estimation, storageImagePath] = await Promise.all([
+      estimateFoodFromImage(bytes, detectedMime, hint, apiKey, {
+        mode,
+        remainingKcal,
+        remainingProteinG,
+      }),
+      uploadPromise,
+    ]);
 
     return NextResponse.json({
       ok: true,
@@ -98,6 +109,9 @@ export async function POST(req: Request) {
       },
     });
   } catch (err) {
+    if (err instanceof FoodAnalysisError) {
+      return NextResponse.json({ ok: false, error: err.message }, { status: err.statusCode });
+    }
     const msg = err instanceof Error ? err.message : 'Food image analysis failed';
     return NextResponse.json({ ok: false, error: msg }, { status: 500 });
   }

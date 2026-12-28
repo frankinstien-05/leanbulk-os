@@ -12,8 +12,13 @@ import {
   flushMutationQueue,
   getQueuedCount,
   loadLocalSnapshot,
+  loadLocalSnapshotSync,
   saveLocalSnapshot,
 } from '@/lib/offline-queue';
+import {
+  buildWorkoutProgressionSummary,
+  getLocalIsoDate,
+} from '@/lib/workout-logs';
 import {
   DEFAULT_NOTIFICATION_CADENCE,
   createDefaultSnapshot,
@@ -44,6 +49,10 @@ import {
 import { resolveEffectiveThemeMode } from '@/lib/theme-tokens';
 import { regenerateAthletePlan } from '@/lib/plan-regeneration';
 import { buildSessionPrepAndCooldown, inferExerciseQuality, orderExercisesByQuality } from '@/lib/training-engine';
+import {
+  applyAndValidateWorkoutPlanUpdate,
+  type NormalizedUpdateWorkoutPlanArgs,
+} from '@/lib/workout-plan-validator';
 import type {
   AiAuditLogEntry,
   AiChatMessage,
@@ -89,6 +98,14 @@ interface AutoRegenNotice {
     minFeasibleMonthlyBudget: number;
     explanation: string;
   };
+}
+
+export interface CoachErrorState {
+  targetUserMsgId: string;
+  prompt: string;
+  images?: ChatAttachedImageInput[];
+  message: string;
+  code?: 'offline' | 'timeout' | 'rate_limit' | 'empty' | 'validation' | 'server' | 'interrupted';
 }
 
 interface AppDataContextValue {
@@ -149,10 +166,18 @@ interface AppDataContextValue {
     weightKg: number;
     repsCompleted: number;
     rpe?: number | null;
+    sessionDate?: string;
+    keepalive?: boolean;
   }) => Promise<{ overloadReady?: boolean; suggestedWeightKg?: number; rpe?: number | null } | null>;
+  unlogWorkoutSet: (payload: { exerciseId: string; setNumber: number; sessionDate?: string; keepalive?: boolean }) => Promise<void>;
+  todayWorkoutSession: {
+    session_date: string;
+    notes: string | null;
+    completed_at: string | null;
+  } | null;
   swapWorkoutExercise: (exerciseId: string, newName: string) => Promise<void>;
   applyDeloadWeek: (pct?: number) => Promise<void>;
-  finishWorkoutSession: (sessionName: string, overloadCount: number) => Promise<void>;
+  finishWorkoutSession: (sessionName: string, overloadCount: number, sessionDate?: string) => Promise<void>;
   toggleMealBlock: (blockId: string) => Promise<void>;
   addMealBlock: (block: Omit<MealScheduleBlock, 'id' | 'user_id' | 'sort_order' | 'is_active'>) => Promise<void>;
   addExtraFoodLog: (payload: {
@@ -197,14 +222,27 @@ interface AppDataContextValue {
     message: string,
     onSentenceOrOptions?:
       | ((sentence: string) => void)
-      | { onSentence?: (sentence: string) => void; images?: ChatAttachedImageInput[] }
-  ) => Promise<void>;
+      | {
+          onSentence?: (sentence: string) => void;
+          images?: ChatAttachedImageInput[];
+          retryUserMsgId?: string;
+          onAccepted?: () => void;
+        }
+  ) => Promise<boolean>;
   sendCoachMessage: (
     message: string,
     onSentenceOrOptions?:
       | ((sentence: string) => void)
-      | { onSentence?: (sentence: string) => void; images?: ChatAttachedImageInput[] }
-  ) => Promise<void>;
+      | {
+          onSentence?: (sentence: string) => void;
+          images?: ChatAttachedImageInput[];
+          retryUserMsgId?: string;
+          onAccepted?: () => void;
+        }
+  ) => Promise<boolean>;
+  retryCoachPrompt: (override?: { userMsgId?: string; prompt?: string }) => Promise<void>;
+  dismissCoachError: (targetUserMsgId?: string) => void;
+  coachErrorsByMsgId: Record<string, CoachErrorState>;
   confirmCoachAction: (messageId: string, action: ProposedCoachAction) => Promise<void>;
   dismissCoachAction: (messageId: string, proposalId: string) => void;
   undoCoachAudit: (auditId: string) => Promise<void>;
@@ -213,6 +251,11 @@ interface AppDataContextValue {
 
 const AppDataContext = createContext<AppDataContextValue | null>(null);
 const SNAPSHOT_STORAGE_KEY = 'leanbulk_snapshot_v1';
+const LAST_USER_STORAGE_KEY = 'lbos_last_user_id';
+
+function getSnapshotStorageKey(userId?: string): string {
+  return `${SNAPSHOT_STORAGE_KEY}_${userId || 'local-athlete-a'}`;
+}
 
 interface CoachReplyPayload {
   replyText: string;
@@ -276,6 +319,13 @@ function buildLeanCoachContext(
     .slice(0, 5)
     .map((a) => a.summary);
 
+  const workoutProgressSummary = buildWorkoutProgressionSummary({
+    exercises: curr.workoutExercises,
+    recentSets: curr.recentWorkoutSets ?? [],
+    defaultIncrementKg: curr.preferences.default_weight_increment_kg,
+    weightUnit: curr.preferences.weight_unit,
+  });
+
   return {
     biometrics: curr.biometrics[0],
     preferences: curr.preferences,
@@ -286,6 +336,9 @@ function buildLeanCoachContext(
     fatigueSummary,
     adaptiveTdeeSummary,
     activeWorkoutSplit,
+    workoutDays: curr.workoutDays,
+    workoutExercises: curr.workoutExercises.filter((e) => e.is_active),
+    workoutProgressSummary,
     recentAppChanges,
     weeklyMilestones: [...stalledOrFlagged, ...recentLogged, ...nextPending].slice(0, 4),
   };
@@ -339,7 +392,11 @@ async function playCoachVoiceReply(
 }
 
 export function AppDataProvider({ children }: { children: React.ReactNode }) {
-  const [snapshot, setSnapshot] = useState<AppSnapshot>(() => createDefaultSnapshot());
+  // Use a constant SSR placeholder date so SSR and initial client hydration never diverge
+  // across timezones or mocked clocks; init() immediately reconciles with local calendar date.
+  const [snapshot, setSnapshot] = useState<AppSnapshot>(() =>
+    createDefaultSnapshot('local-athlete-a', '2026-12-28')
+  );
   const [loading, setLoading] = useState(true);
   const [syncError, setSyncError] = useState<AppDataContextValue['syncError']>(null);
   const [tourOpen, setTourOpen] = useState(false);
@@ -348,8 +405,15 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
   const [coachOpen, setCoachOpen] = useState(false);
   const [foodModalOpen, setFoodModalOpen] = useState(false);
   const [coachBusy, setCoachBusy] = useState(false);
+  const [coachErrorsByMsgId, setCoachErrorsByMsgId] = useState<Record<string, CoachErrorState>>({});
+  const coachErrorsRef = useRef<Record<string, CoachErrorState>>({});
+  coachErrorsRef.current = coachErrorsByMsgId;
+  const coachInFlightRef = useRef(false);
+  const coachLastDispatchRef = useRef<{ key: string; at: number } | null>(null);
+  const dismissedCoachErrIdsRef = useRef<Set<string>>(new Set());
   const [lastNudgeError, setLastNudgeError] = useState<string | null>(null);
   const [lastAutoRegenNotice, setLastAutoRegenNotice] = useState<AutoRegenNotice | null>(null);
+  const [todayWorkoutSession, setTodayWorkoutSession] = useState<AppDataContextValue['todayWorkoutSession']>(null);
   const nudgeInFlightRef = useRef(false);
 
   const dismissAutoRegenNotice = useCallback(() => setLastAutoRegenNotice(null), []);
@@ -417,7 +481,8 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
     setSyncError(null);
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
     try {
-      const res = await fetch(`/api/bootstrap?date=${getTodayIsoDate()}`, { cache: 'no-store' });
+      const localToday = typeof window !== 'undefined' ? getLocalIsoDate() : getTodayIsoDate();
+      const res = await fetch(`/api/bootstrap?date=${localToday}`, { cache: 'no-store' });
       if (res.status === 401) {
         // Local unauthenticated preview mode keeps local snapshot cleanly
         return;
@@ -441,20 +506,50 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
 
       const payload = await res.json();
       if (payload?.ok && payload.data) {
+        if (typeof window !== 'undefined' && payload.data.userId) {
+          try {
+            window.localStorage.setItem(LAST_USER_STORAGE_KEY, payload.data.userId);
+          } catch {
+            // Ignore storage errors
+          }
+        }
+        if (payload.data.todayWorkoutSession) {
+          setTodayWorkoutSession(payload.data.todayWorkoutSession);
+        } else {
+          setTodayWorkoutSession(null);
+        }
         const baseDefault = createDefaultSnapshot(payload.data.userId);
         setSnapshot((prev) => {
+          const sameUser = prev.userId === payload.data.userId;
+          if (!sameUser) {
+            mutatedKeysRef.current.clear();
+          }
           const nextMerged: AppSnapshot = {
             ...baseDefault,
             ...payload.data,
             preferences: payload.data.preferences ?? baseDefault.preferences,
             budgetSettings: payload.data.budgetSettings ?? baseDefault.budgetSettings,
           };
-          for (const key of mutatedKeysRef.current) {
-            (nextMerged as unknown as Record<string, unknown>)[key as string] =
-              (prev as unknown as Record<string, unknown>)[key as string];
+          if (sameUser) {
+            const serverUserContents = new Set(
+              nextMerged.aiMessages.filter((m) => m.role === 'user').map((m) => m.content)
+            );
+            const unansweredPrevUsers = prev.aiMessages.filter((m, idx) => {
+              if (m.role !== 'user') return false;
+              const next = prev.aiMessages[idx + 1];
+              const isUnanswered = !next || next.role === 'user';
+              return isUnanswered && !serverUserContents.has(m.content);
+            });
+            if (unansweredPrevUsers.length > 0) {
+              nextMerged.aiMessages = [...nextMerged.aiMessages, ...unansweredPrevUsers];
+            }
+            for (const key of mutatedKeysRef.current) {
+              (nextMerged as unknown as Record<string, unknown>)[key as string] =
+                (prev as unknown as Record<string, unknown>)[key as string];
+            }
           }
           snapshotRef.current = nextMerged;
-          void saveLocalSnapshot(SNAPSHOT_STORAGE_KEY, nextMerged);
+          void saveLocalSnapshot(getSnapshotStorageKey(nextMerged.userId), nextMerged);
           return nextMerged;
         });
 
@@ -480,23 +575,53 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
     let active = true;
     async function init() {
       try {
-        const cached = await loadLocalSnapshot<AppSnapshot>(SNAPSHOT_STORAGE_KEY);
-        if (cached && active) {
-          const today = getTodayIsoDate();
-          if (cached.todayDate !== today) {
-            cached.todayDate = today;
-            cached.completedHabitIds = [];
-            cached.completedMealBlockIds = [];
-            cached.extraFoodLogs = [];
-            cached.todayCheckin = {
-              ...cached.todayCheckin,
+        const lastUserId =
+          typeof window !== 'undefined'
+            ? window.localStorage.getItem(LAST_USER_STORAGE_KEY) || 'local-athlete-a'
+            : 'local-athlete-a';
+        const today = getLocalIsoDate();
+        const normalizeCachedForToday = (snap: AppSnapshot): AppSnapshot => {
+          if (snap.todayDate === today) return snap;
+          return {
+            ...snap,
+            todayDate: today,
+            completedHabitIds: [],
+            completedMealBlockIds: [],
+            extraFoodLogs: [],
+            todayCheckin: {
+              ...snap.todayCheckin,
               checkin_date: today,
               hydration_ml: 0,
               total_xp: 0,
               completion_pct: 0,
               day_rank: 'Reset',
-            };
-          }
+            },
+          };
+        };
+
+        const syncCached = loadLocalSnapshotSync<AppSnapshot>(getSnapshotStorageKey(lastUserId));
+        if (syncCached && (!syncCached.userId || syncCached.userId === lastUserId) && active) {
+          const normalizedSync = normalizeCachedForToday(syncCached);
+          const preHydrated: AppSnapshot = {
+            ...snapshotRef.current,
+            ...normalizedSync,
+            preferences: normalizedSync.preferences ?? snapshotRef.current.preferences,
+            budgetSettings: normalizedSync.budgetSettings ?? snapshotRef.current.budgetSettings,
+          };
+          snapshotRef.current = preHydrated;
+          setSnapshot(preHydrated);
+        }
+        const scopedCached = (await loadLocalSnapshot<AppSnapshot>(getSnapshotStorageKey(lastUserId))) ?? syncCached;
+        const legacyCached =
+          !scopedCached && lastUserId === 'local-athlete-a'
+            ? await loadLocalSnapshot<AppSnapshot>(SNAPSHOT_STORAGE_KEY)
+            : null;
+        const rawCached = scopedCached ?? legacyCached;
+        const cached =
+          rawCached && (!rawCached.userId || rawCached.userId === lastUserId)
+            ? normalizeCachedForToday(rawCached)
+            : null;
+        if (cached && active) {
           setSnapshot((prev) => {
             const hydrated: AppSnapshot = {
               ...prev,
@@ -511,14 +636,25 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
             }
             snapshotRef.current = hydrated;
             if (mutatedKeysRef.current.size > 0) {
-              void saveLocalSnapshot(SNAPSHOT_STORAGE_KEY, hydrated);
+              void saveLocalSnapshot(getSnapshotStorageKey(hydrated.userId), hydrated);
             }
             return hydrated;
+          });
+        } else if (active && snapshotRef.current.todayDate !== today) {
+          setSnapshot((prev) => {
+            const updated = { ...prev, todayDate: today };
+            snapshotRef.current = updated;
+            return updated;
           });
         }
 
         const qCount = await getQueuedCount();
         if (active) setOfflineQueueCount(qCount);
+
+        if (qCount > 0 && (typeof navigator === 'undefined' || navigator.onLine)) {
+          const { remaining } = await flushMutationQueue();
+          if (active) setOfflineQueueCount(remaining);
+        }
 
         await runBootstrap();
       } finally {
@@ -529,15 +665,24 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
 
     const handleOnline = async () => {
       setIsOnline(true);
-      const { remaining } = await flushMutationQueue();
+      const { flushed, remaining } = await flushMutationQueue();
       setOfflineQueueCount(remaining);
+      if (flushed > 0 && snapshotRef.current.authenticated) {
+        await runBootstrap();
+      }
     };
     const handleOffline = () => setIsOnline(false);
+    const handleQueueUpdated = () => {
+      void getQueuedCount().then((c) => {
+        if (active) setOfflineQueueCount(c);
+      });
+    };
 
     if (typeof window !== 'undefined') {
       setIsOnline(navigator.onLine);
       window.addEventListener('online', handleOnline);
       window.addEventListener('offline', handleOffline);
+      window.addEventListener('lbos-queue-updated', handleQueueUpdated);
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.register('/sw.js').catch(() => {});
       }
@@ -547,9 +692,10 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', handleOnline);
         window.removeEventListener('offline', handleOffline);
+        window.removeEventListener('lbos-queue-updated', handleQueueUpdated);
       }
     };
-  }, []);
+  }, [runBootstrap]);
 
   const idbFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const debounceTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
@@ -580,10 +726,11 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
     snapshotRef.current = trimmed;
     setSnapshot(trimmed);
 
-    if (idbFlushTimerRef.current) clearTimeout(idbFlushTimerRef.current);
-    idbFlushTimerRef.current = setTimeout(() => {
-      void saveLocalSnapshot(SNAPSHOT_STORAGE_KEY, trimmed);
-    }, 25);
+    if (idbFlushTimerRef.current) {
+      clearTimeout(idbFlushTimerRef.current);
+      idbFlushTimerRef.current = null;
+    }
+    void saveLocalSnapshot(getSnapshotStorageKey(trimmed.userId), trimmed);
   }, []);
 
   const dispatchServerMutation = useCallback(
@@ -594,12 +741,19 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       keepalive = false
     ) => {
       if (!snapshotRef.current.authenticated) return;
+      const mutationId =
+        typeof body.clientMutationId === 'string' && body.clientMutationId
+          ? body.clientMutationId
+          : crypto.randomUUID();
+      const payloadBody =
+        'clientMutationId' in body ? body : { ...body, clientMutationId: mutationId };
+
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         const count = await enqueueMutation({
-          id: crypto.randomUUID(),
+          id: mutationId,
           endpoint,
           method,
-          body,
+          body: payloadBody,
         });
         setOfflineQueueCount(count);
         return;
@@ -608,16 +762,16 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
         const res = await fetch(endpoint, {
           method,
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
+          body: JSON.stringify(payloadBody),
           keepalive,
         });
         if (!res.ok) {
-          if (res.status >= 500) {
+          if (res.status >= 500 || res.status === 429) {
             const count = await enqueueMutation({
-              id: crypto.randomUUID(),
+              id: mutationId,
               endpoint,
               method,
-              body,
+              body: payloadBody,
             });
             setOfflineQueueCount(count);
           } else if (res.status !== 401) {
@@ -630,10 +784,10 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
         }
       } catch {
         const count = await enqueueMutation({
-          id: crypto.randomUUID(),
+          id: mutationId,
           endpoint,
           method,
-          body,
+          body: payloadBody,
         });
         setOfflineQueueCount(count);
       }
@@ -665,7 +819,7 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
         clearTimeout(idbFlushTimerRef.current);
         idbFlushTimerRef.current = null;
       }
-      void saveLocalSnapshot(SNAPSHOT_STORAGE_KEY, snapshotRef.current);
+      void saveLocalSnapshot(getSnapshotStorageKey(snapshotRef.current.userId), snapshotRef.current);
       void flushPendingDebouncedMutations(true);
     };
     const onVis = () => {
@@ -674,7 +828,7 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
           clearTimeout(idbFlushTimerRef.current);
           idbFlushTimerRef.current = null;
         }
-        void saveLocalSnapshot(SNAPSHOT_STORAGE_KEY, snapshotRef.current);
+        void saveLocalSnapshot(getSnapshotStorageKey(snapshotRef.current.userId), snapshotRef.current);
         void flushPendingDebouncedMutations(true);
       }
     };
@@ -1233,40 +1387,56 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       weightKg: number;
       repsCompleted: number;
       rpe?: number | null;
+      sessionDate?: string;
+      keepalive?: boolean;
     }) => {
       const curr = snapshotRef.current;
+      const targetDate = payload.sessionDate ?? getLocalIsoDate();
       const ex = curr.workoutExercises.find((e) => e.id === payload.exerciseId);
-      const isPr = ex ? payload.weightKg > ex.current_working_weight_kg : false;
+      const safeWeightKg = roundTo(Math.max(0, Math.min(500, payload.weightKg)), 2);
+      const safeReps = roundTo(Math.max(0, Math.min(500, payload.repsCompleted)), 2);
+      const isPr = ex ? safeWeightKg > ex.current_working_weight_kg : false;
       const localSet: RecentWorkoutSet = {
         id: `ws-${crypto.randomUUID().slice(0, 8)}`,
         exercise_id: payload.exerciseId,
         exercise_name: ex?.name,
-        session_date: curr.todayDate,
+        session_date: targetDate,
         set_number: payload.setNumber,
-        weight_kg: payload.weightKg,
-        reps_completed: payload.repsCompleted,
+        weight_kg: safeWeightKg,
+        reps_completed: safeReps,
         rpe: payload.rpe ?? null,
         is_pr: isPr,
       };
-      persistSnapshot((prev) => ({
-        ...prev,
-        recentWorkoutSets: [localSet, ...(prev.recentWorkoutSets ?? [])].slice(0, 30),
-      }));
+      persistSnapshot((prev) => {
+        const filtered = (prev.recentWorkoutSets ?? []).filter(
+          (s) =>
+            !(
+              s.exercise_id === payload.exerciseId &&
+              s.session_date === targetDate &&
+              s.set_number === payload.setNumber
+            )
+        );
+        return {
+          ...prev,
+          recentWorkoutSets: [localSet, ...filtered].slice(0, 300),
+        };
+      });
 
       if (!curr.authenticated) return { rpe: payload.rpe ?? null };
+      const mutationId = crypto.randomUUID();
       const body = {
         action: 'log_set',
         exerciseId: payload.exerciseId,
-        sessionDate: curr.todayDate,
+        sessionDate: targetDate,
         setNumber: payload.setNumber,
-        weightKg: payload.weightKg,
-        repsCompleted: payload.repsCompleted,
+        weightKg: safeWeightKg,
+        repsCompleted: safeReps,
         ...(typeof payload.rpe === 'number' ? { rpe: payload.rpe } : {}),
-        clientMutationId: crypto.randomUUID(),
+        clientMutationId: mutationId,
       };
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         const count = await enqueueMutation({
-          id: crypto.randomUUID(),
+          id: mutationId,
           endpoint: '/api/workouts/log-set',
           method: 'POST',
           body,
@@ -1279,12 +1449,22 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
+          keepalive: Boolean(payload.keepalive),
         });
         const json = await res.json().catch(() => null);
         if (res.ok && json?.ok) return json.data ?? { rpe: payload.rpe ?? null };
+        if (res.status >= 500 || res.status === 429) {
+          const count = await enqueueMutation({
+            id: mutationId,
+            endpoint: '/api/workouts/log-set',
+            method: 'POST',
+            body,
+          });
+          setOfflineQueueCount(count);
+        }
       } catch {
         const count = await enqueueMutation({
-          id: crypto.randomUUID(),
+          id: mutationId,
           endpoint: '/api/workouts/log-set',
           method: 'POST',
           body,
@@ -1294,6 +1474,36 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       return { rpe: payload.rpe ?? null };
     },
     [persistSnapshot]
+  );
+
+  const unlogWorkoutSet = useCallback(
+    async (payload: { exerciseId: string; setNumber: number; sessionDate?: string; keepalive?: boolean }) => {
+      const targetDate = payload.sessionDate ?? getLocalIsoDate();
+      persistSnapshot((prev) => ({
+        ...prev,
+        recentWorkoutSets: (prev.recentWorkoutSets ?? []).filter(
+          (s) =>
+            !(
+              s.exercise_id === payload.exerciseId &&
+              s.session_date === targetDate &&
+              s.set_number === payload.setNumber
+            )
+        ),
+      }));
+      await dispatchServerMutation(
+        '/api/workouts/log-set',
+        'POST',
+        {
+          action: 'unlog_set',
+          exerciseId: payload.exerciseId,
+          sessionDate: targetDate,
+          setNumber: payload.setNumber,
+          clientMutationId: crypto.randomUUID(),
+        },
+        Boolean(payload.keepalive)
+      );
+    },
+    [persistSnapshot, dispatchServerMutation]
   );
 
   const swapWorkoutExercise = useCallback(
@@ -1361,8 +1571,15 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
   );
 
   const finishWorkoutSession = useCallback(
-    async (sessionName: string, overloadCount: number) => {
+    async (sessionName: string, overloadCount: number, sessionDate?: string) => {
       const curr = snapshotRef.current;
+      const targetDate = sessionDate ?? getLocalIsoDate();
+      const finishedAt = new Date().toISOString();
+      setTodayWorkoutSession({
+        session_date: targetDate,
+        notes: sessionName,
+        completed_at: finishedAt,
+      });
       const workoutHabit = curr.habits.find((h) => h.habit_type === 'workout_auto' && h.is_active);
       if (workoutHabit && !curr.completedHabitIds.includes(workoutHabit.id)) {
         await toggleHabit(workoutHabit.id);
@@ -1371,7 +1588,7 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
         action: 'finish_session',
         sessionName,
         overloadCount,
-        sessionDate: curr.todayDate,
+        sessionDate: targetDate,
         clientMutationId: crypto.randomUUID(),
       });
     },
@@ -2173,147 +2390,45 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
         });
       } else if (toolName === 'update_workout_plan') {
         summary = String(args.reason ?? 'Updated workout split via Coach');
-        const rawDays = Array.isArray(args.days)
-          ? (args.days as Array<{
-              day_of_week: number;
-              session_name: string;
-              session_type: 'lifting' | 'athletic' | 'active_rest' | 'full_rest';
-              notes?: string | null;
-              exercises?: Array<{
-                name: string;
-                quality?: 'power' | 'strength' | 'hypertrophy' | 'mobility';
-                target_sets?: number;
-                rep_min?: number;
-                rep_max?: number;
-                custom_increment_kg?: number | null;
-                current_working_weight_kg?: number;
-              }>;
-            }>)
-          : [];
-        const rawChanges = Array.isArray(args.changes)
-          ? (args.changes as Array<Record<string, unknown>>)
-          : [];
-        const defaultDow = typeof args.day_of_week === 'number' ? args.day_of_week : 1;
-
-        persistSnapshot((prev) => {
-          let nextDays = [...prev.workoutDays];
-          let nextExercises = [...prev.workoutExercises];
-
-          if (rawDays.length > 0) {
-            const incomingByDow = new Map(rawDays.map((d) => [d.day_of_week, d]));
-            nextDays = nextDays.map((existingDay) => {
-              const rep = incomingByDow.get(existingDay.day_of_week);
-              return rep
-                ? {
-                    ...existingDay,
-                    session_name: rep.session_name,
-                    session_type: rep.session_type,
-                    notes: rep.notes ?? existingDay.notes,
-                  }
-                : existingDay;
-            });
-
-            const replacedDayIds = new Set(
-              nextDays.filter((d) => incomingByDow.has(d.day_of_week)).map((d) => d.id)
-            );
-            nextExercises = nextExercises.filter((ex) => !replacedDayIds.has(ex.workout_day_id));
-
-            for (const d of rawDays) {
-              const targetDay = nextDays.find((nd) => nd.day_of_week === d.day_of_week);
-              if (!targetDay) continue;
-              const mapped = orderExercisesByQuality(
-                (d.exercises ?? []).map((ex, idx) => ({
-                  id: crypto.randomUUID(),
-                  user_id: prev.userId,
-                  workout_day_id: targetDay.id,
-                  name: ex.name,
-                  quality: ex.quality ?? inferExerciseQuality(ex.name),
-                  target_sets: ex.target_sets ?? 3,
-                  rep_min: ex.rep_min ?? 8,
-                  rep_max: ex.rep_max ?? 12,
-                  rep_unit: 'reps',
-                  custom_increment_kg: ex.custom_increment_kg ?? null,
-                  current_working_weight_kg: ex.current_working_weight_kg ?? 0,
-                  rest_seconds: suggestRestSeconds(ex.name),
-                  form_cue: null,
-                  sort_order: idx + 1,
-                  is_active: true,
-                }))
-              );
-              nextExercises.push(...mapped);
-              const prep = buildSessionPrepAndCooldown(targetDay, mapped, prev.preferences.weight_unit);
-              targetDay.warmup_blocks = prep.warmup;
-              targetDay.cooldown_blocks = prep.cooldown;
-            }
-          }
-
-          if (rawChanges.length > 0) {
-            for (const ch of rawChanges) {
-              const action = String(ch.action ?? 'update');
-              const matchLower = String(ch.name ?? '').toLowerCase();
-              const targetDow = typeof ch.day_of_week === 'number' ? ch.day_of_week : defaultDow;
-              const targetDay = nextDays.find((d) => d.day_of_week === targetDow) ?? nextDays[0];
-
-              if (action === 'remove') {
-                nextExercises = nextExercises.filter(
-                  (e) =>
-                    !(
-                      e.name.toLowerCase().includes(matchLower) &&
-                      (ch.day_of_week === undefined || e.workout_day_id === targetDay?.id)
-                    )
-                );
-              } else if (action === 'add' && targetDay) {
-                const name = String(ch.new_name ?? ch.name ?? 'Exercise');
-                const quality = (ch.quality as WorkoutExercise['quality']) ?? inferExerciseQuality(name);
-                nextExercises.push({
-                  id: crypto.randomUUID(),
-                  user_id: prev.userId,
-                  workout_day_id: targetDay.id,
-                  name,
-                  quality,
-                  target_sets: Number(ch.target_sets ?? 3),
-                  rep_min: Number(ch.rep_min ?? 8),
-                  rep_max: Number(ch.rep_max ?? 12),
-                  rep_unit: String(ch.rep_unit ?? 'reps'),
-                  custom_increment_kg: ch.custom_increment_kg != null ? Number(ch.custom_increment_kg) : 2.5,
-                  current_working_weight_kg: Number(ch.current_working_weight_kg ?? 0),
-                  rest_seconds: Number(ch.rest_seconds ?? suggestRestSeconds(name)),
-                  form_cue: ch.form_cue ? String(ch.form_cue) : null,
-                  sort_order: nextExercises.length + 1,
-                  is_active: true,
-                });
-              } else {
-                nextExercises = nextExercises.map((e) => {
-                  const matches =
-                    e.name.toLowerCase().includes(matchLower) &&
-                    (ch.day_of_week === undefined || e.workout_day_id === targetDay?.id);
-                  if (!matches) return e;
-                  const nextName = ch.new_name ? String(ch.new_name) : e.name;
-                  return {
-                    ...e,
-                    name: nextName,
-                    quality: (ch.quality as WorkoutExercise['quality']) ?? inferExerciseQuality(nextName),
-                    target_sets: ch.target_sets != null ? Number(ch.target_sets) : e.target_sets,
-                    rep_min: ch.rep_min != null ? Number(ch.rep_min) : e.rep_min,
-                    rep_max: ch.rep_max != null ? Number(ch.rep_max) : e.rep_max,
-                    current_working_weight_kg:
-                      ch.current_working_weight_kg != null
-                        ? Number(ch.current_working_weight_kg)
-                        : e.current_working_weight_kg,
-                    rest_seconds: ch.rest_seconds != null ? Number(ch.rest_seconds) : suggestRestSeconds(nextName),
-                    form_cue: ch.form_cue ? String(ch.form_cue) : e.form_cue,
-                  };
-                });
-              }
-            }
-          }
-
-          return {
-            ...prev,
-            workoutDays: nextDays,
-            workoutExercises: nextExercises,
-          };
+        const currSnapshot = snapshotRef.current;
+        const evaluated = applyAndValidateWorkoutPlanUpdate({
+          userId: currSnapshot.userId,
+          currentDays: currSnapshot.workoutDays,
+          currentExercises: currSnapshot.workoutExercises,
+          args: args as unknown as NormalizedUpdateWorkoutPlanArgs,
+          defaultIncrementKg: currSnapshot.preferences.default_weight_increment_kg,
+          weightUnit: currSnapshot.preferences.weight_unit,
+          sessionLengthMinutes:
+            typeof args.session_length_minutes === 'number'
+              ? args.session_length_minutes
+              : currSnapshot.preferences.training_profile?.session_length_minutes ?? null,
+          injuries:
+            typeof args.injuries === 'string'
+              ? args.injuries
+              : currSnapshot.preferences.training_profile?.injuries ?? null,
+          expectedTrainingDays:
+            typeof args.training_days_per_week === 'number'
+              ? args.training_days_per_week
+              : null,
         });
+
+        if (!evaluated.validation.valid) {
+          throw new Error(evaluated.validation.violations.join('; '));
+        }
+
+        const hydratedDays = evaluated.nextDays.map((day) => {
+          const dayEx = evaluated.nextExercises.filter(
+            (e) => e.workout_day_id === day.id && e.is_active
+          );
+          const prep = buildSessionPrepAndCooldown(day, dayEx, currSnapshot.preferences.weight_unit);
+          return { ...day, warmup_blocks: prep.warmup, cooldown_blocks: prep.cooldown };
+        });
+
+        persistSnapshot((prev) => ({
+          ...prev,
+          workoutDays: hydratedDays,
+          workoutExercises: evaluated.nextExercises,
+        }));
       }
 
       const afterSnapshot = {
@@ -2354,19 +2469,55 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       message: string,
       onSentenceOrOptions?:
         | ((sentence: string) => void)
-        | { onSentence?: (sentence: string) => void; images?: ChatAttachedImageInput[] }
-    ) => {
+        | {
+            onSentence?: (sentence: string) => void;
+            images?: ChatAttachedImageInput[];
+            retryUserMsgId?: string;
+            onAccepted?: () => void;
+          }
+    ): Promise<boolean> => {
       const trimmed = message.trim();
-      if (!trimmed) return;
+      if (!trimmed) return false;
+      const opts = typeof onSentenceOrOptions === 'object' ? onSentenceOrOptions : undefined;
       const onSentence =
-        typeof onSentenceOrOptions === 'function'
-          ? onSentenceOrOptions
-          : onSentenceOrOptions?.onSentence;
-      const images =
-        typeof onSentenceOrOptions === 'object' ? onSentenceOrOptions?.images : undefined;
-      const curr = snapshotRef.current;
+        typeof onSentenceOrOptions === 'function' ? onSentenceOrOptions : opts?.onSentence;
+      const images = opts?.images;
+      const retryUserMsgId = opts?.retryUserMsgId;
 
-      const userMsg: AiChatMessage = {
+      if (coachInFlightRef.current) return false;
+
+      const dedupeKey = `${trimmed}::${images?.map((i) => i.name).join(',') ?? ''}`;
+      const nowMs = Date.now();
+      if (
+        !retryUserMsgId &&
+        coachLastDispatchRef.current &&
+        coachLastDispatchRef.current.key === dedupeKey &&
+        nowMs - coachLastDispatchRef.current.at < 700
+      ) {
+        return false;
+      }
+
+      if (trimmed.length > 4000) {
+        const targetId = retryUserMsgId ?? 'validation';
+        setCoachErrorsByMsgId((prev) => ({
+          ...prev,
+          [targetId]: {
+            targetUserMsgId: targetId,
+            prompt: trimmed,
+            images,
+            message: `Prompt is too long (${trimmed.length}/4,000 chars). Shorten it and try again.`,
+            code: 'validation',
+          },
+        }));
+        return false;
+      }
+
+      const curr = snapshotRef.current;
+      const existingRetryMsg = retryUserMsgId
+        ? curr.aiMessages.find((m) => m.id === retryUserMsgId && m.role === 'user')
+        : undefined;
+
+      const userMsg: AiChatMessage = existingRetryMsg ?? {
         id: `msg-${crypto.randomUUID().slice(0, 8)}`,
         role: 'user',
         content: trimmed,
@@ -2379,17 +2530,48 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       };
       const assistantMsgId = `msg-${crypto.randomUUID().slice(0, 8)}`;
 
-      const history = curr.aiMessages
-        .filter((m) => m.role === 'user' || m.role === 'assistant')
+      opts?.onAccepted?.();
+      setCoachErrorsByMsgId((prev) => {
+        if (!prev[userMsg.id] && !prev.validation) return prev;
+        const next = { ...prev };
+        delete next[userMsg.id];
+        delete next.validation;
+        return next;
+      });
+      dismissedCoachErrIdsRef.current.delete(userMsg.id);
+      coachLastDispatchRef.current = { key: dedupeKey, at: nowMs };
+
+      const priorMessages = existingRetryMsg
+        ? curr.aiMessages.slice(0, curr.aiMessages.findIndex((m) => m.id === existingRetryMsg.id))
+        : curr.aiMessages;
+
+      const history = priorMessages
+        .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim().length > 0)
         .slice(-6)
-        .map((m) => ({ role: m.role, content: m.content }));
+        .map((m) => ({ role: m.role, content: m.content.trim().slice(0, 2000) }));
 
       const leanContext = buildLeanCoachContext(curr, todayScore, todayNutrition, budgetTotals);
 
-      persistSnapshot((prev) => ({
-        ...prev,
-        aiMessages: [...prev.aiMessages, userMsg],
-      }));
+      if (!existingRetryMsg) {
+        persistSnapshot((prev) => ({
+          ...prev,
+          aiMessages: [...prev.aiMessages, userMsg],
+        }));
+      }
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setCoachErrorsByMsgId((prev) => ({
+          ...prev,
+          [userMsg.id]: {
+            targetUserMsgId: userMsg.id,
+            prompt: trimmed,
+            images,
+            message: 'You are offline. Reconnect to the internet and tap Retry.',
+            code: 'offline',
+          },
+        }));
+        return false;
+      }
 
       const upsertAssistantMessage = (patch: Partial<AiChatMessage> & { content: string }) => {
         persistSnapshot((prev) => {
@@ -2402,26 +2584,51 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
               ),
             };
           }
+          const newAssistantMsg: AiChatMessage = {
+            id: assistantMsgId,
+            role: 'assistant',
+            created_at: new Date().toISOString(),
+            ...patch,
+          };
+          if (existingRetryMsg) {
+            const targetIdx = prev.aiMessages.findIndex((m) => m.id === existingRetryMsg.id);
+            if (targetIdx >= 0) {
+              const nextMsgs = [...prev.aiMessages];
+              if (nextMsgs[targetIdx + 1]?.role === 'assistant') {
+                nextMsgs[targetIdx + 1] = newAssistantMsg;
+              } else {
+                nextMsgs.splice(targetIdx + 1, 0, newAssistantMsg);
+              }
+              return { ...prev, aiMessages: nextMsgs };
+            }
+          }
           return {
             ...prev,
-            aiMessages: [
-              ...prev.aiMessages,
-              {
-                id: assistantMsgId,
-                role: 'assistant',
-                created_at: new Date().toISOString(),
-                ...patch,
-              },
-            ],
+            aiMessages: [...prev.aiMessages, newAssistantMsg],
           };
         });
       };
 
+      coachInFlightRef.current = true;
       setCoachBusy(true);
+
+      const abortController = new AbortController();
+      let timedOut = false;
+      let timeoutId: ReturnType<typeof setTimeout> | null = null;
+      const resetTimeout = () => {
+        if (timeoutId) clearTimeout(timeoutId);
+        timeoutId = setTimeout(() => {
+          timedOut = true;
+          abortController.abort();
+        }, 45000);
+      };
+      resetTimeout();
+
       try {
         const res = await fetch('/api/coach/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: abortController.signal,
           body: JSON.stringify({
             message: trimmed,
             images: images?.map((img) => ({
@@ -2435,6 +2642,7 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
           }),
         });
 
+        resetTimeout();
         const contentType = res.headers.get('content-type') ?? '';
         let finalReply: CoachReplyPayload | null = null;
         let streamedText = '';
@@ -2450,7 +2658,7 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
         };
 
         if (contentType.includes('application/json') || !res.body) {
-          const data = await res.json();
+          const data = await res.json().catch(() => null);
           if (!res.ok || !data?.ok) {
             throw new Error(data?.error || `Coach error (HTTP ${res.status})`);
           }
@@ -2459,7 +2667,8 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
           }
         } else {
           if (!res.ok) {
-            const errText = await res.text().catch(() => '');
+            const errJson = await res.json().catch(() => null);
+            const errText = errJson?.error || (await res.text().catch(() => ''));
             throw new Error(errText || `Coach stream failed (HTTP ${res.status})`);
           }
           const reader = res.body.getReader();
@@ -2513,6 +2722,7 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
+            resetTimeout();
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split('\n');
             buffer = lines.pop() ?? '';
@@ -2529,116 +2739,247 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
-        const replyText = finalReply?.replyText || streamedText;
-        if (replyText) {
-          const appliedIds: string[] = [];
-          if (
-            finalReply?.executedLocalTools?.length &&
-            snapshotRef.current.preferences.ai_autonomy_mode === 'autopilot'
-          ) {
-            for (const t of finalReply.executedLocalTools) {
-              const entry = applyLocalCoachTool(t.tool_name, t.args, 'autopilot');
-              appliedIds.push(entry.id);
+        const replyText = (finalReply?.replyText || streamedText).trim();
+        const hasActions = Boolean(
+          finalReply?.proposedActions?.length ||
+            finalReply?.executedLocalTools?.length ||
+            finalReply?.autoAppliedAudits?.length
+        );
+
+        if (!replyText && !hasActions) {
+          throw new Error('AI Coach returned an empty response. Tap Retry to try again.');
+        }
+
+        const finalText =
+          replyText ||
+          (finalReply?.proposedActions?.length
+            ? 'Prepared a Confirm-First plan adjustment card below.'
+            : 'Applied plan update directly to your live app tabs (1-click Undo ready).');
+
+        const appliedIds: string[] = [];
+        if (
+          finalReply?.executedLocalTools?.length &&
+          snapshotRef.current.preferences.ai_autonomy_mode === 'autopilot'
+        ) {
+          for (const t of finalReply.executedLocalTools) {
+            if (t.tool_name === 'update_workout_plan' || t.tool_name === 'apply_equipment_plan') {
+              continue;
             }
-          }
-
-          upsertAssistantMessage({
-            content: replyText,
-            proposed_actions: finalReply?.proposedActions ?? null,
-            applied_audit_ids: [
-              ...(finalReply?.autoAppliedAudits?.map((a) => a.id) ?? []),
-              ...appliedIds,
-            ],
-          });
-
-          if (finalReply?.autoAppliedAudits?.length) {
-            persistSnapshot((prev) => {
-              let next: AppSnapshot = {
-                ...prev,
-                aiAuditLog: [...(finalReply?.autoAppliedAudits ?? []), ...prev.aiAuditLog],
-              };
-              for (const audit of finalReply?.autoAppliedAudits ?? []) {
-                const after = (audit.after_snapshot ?? {}) as Record<string, unknown>;
-                if (after.biometrics && typeof after.biometrics === 'object') {
-                  const bio = after.biometrics as AthleteBiometrics;
-                  next = {
-                    ...next,
-                    biometrics: [bio, ...next.biometrics.slice(1)],
-                    habits: next.habits.map((h) =>
-                      h.habit_type === 'calorie_auto'
-                        ? { ...h, title: `Surplus ~${bio.daily_calorie_target.toLocaleString()} kcal`, target_numeric: bio.daily_calorie_target }
-                        : h.habit_type === 'protein_auto'
-                          ? { ...h, title: `Protein ~${bio.daily_protein_target_g}g+`, target_numeric: bio.daily_protein_target_g }
-                          : h
-                    ),
-                  };
-                }
-                if (Array.isArray(after.budgetItems)) {
-                  next = { ...next, budgetItems: after.budgetItems as BudgetItem[] };
-                }
-                if (Array.isArray(after.gearItems)) {
-                  next = { ...next, gearItems: after.gearItems as typeof next.gearItems };
-                }
-                if (typeof after.coach_memory === 'string') {
-                  next = { ...next, preferences: { ...next.preferences, coach_memory: after.coach_memory } };
-                }
-                if (after.extraFoodLog && typeof after.extraFoodLog === 'object') {
-                  next = {
-                    ...next,
-                    extraFoodLogs: [after.extraFoodLog as typeof next.extraFoodLogs[number], ...next.extraFoodLogs],
-                  };
-                }
-                const afterEx = Array.isArray(after.workout_exercises)
-                  ? (after.workout_exercises as WorkoutExercise[])
-                  : Array.isArray(after.workoutExercises)
-                    ? (after.workoutExercises as WorkoutExercise[])
-                    : null;
-                const afterDays = Array.isArray(after.workout_days)
-                  ? (after.workout_days as WorkoutDay[])
-                  : Array.isArray(after.workoutDays)
-                    ? (after.workoutDays as WorkoutDay[])
-                    : null;
-                if (afterEx) {
-                  const hydratedEx = orderExercisesByQuality(
-                    afterEx.map((ex) => ({ ...ex, quality: ex.quality ?? inferExerciseQuality(ex.name) }))
-                  );
-                  const baseDays = afterDays ?? next.workoutDays;
-                  const hydratedDays = baseDays.map((d) => {
-                    const dEx = hydratedEx.filter((ex) => ex.workout_day_id === d.id && ex.is_active);
-                    const prep = buildSessionPrepAndCooldown(d, dEx, next.preferences.weight_unit);
-                    return { ...d, warmup_blocks: prep.warmup, cooldown_blocks: prep.cooldown };
-                  });
-                  next = { ...next, workoutDays: hydratedDays, workoutExercises: hydratedEx };
-                }
-              }
-              return next;
-            });
-          }
-
-          if (onSentence) {
-            if (emittedSentenceCount === 0) {
-              emitSentence(replyText);
-            }
-          } else {
-            void playCoachVoiceReply(replyText, snapshotRef.current.preferences);
+            const entry = applyLocalCoachTool(t.tool_name, t.args, 'autopilot');
+            appliedIds.push(entry.id);
           }
         }
+
+        upsertAssistantMessage({
+          content: finalText,
+          proposed_actions: finalReply?.proposedActions ?? null,
+          applied_audit_ids: [
+            ...(finalReply?.autoAppliedAudits?.map((a) => a.id) ?? []),
+            ...appliedIds,
+          ],
+        });
+
+        if (finalReply?.autoAppliedAudits?.length) {
+          persistSnapshot((prev) => {
+            let next: AppSnapshot = {
+              ...prev,
+              aiAuditLog: [...(finalReply?.autoAppliedAudits ?? []), ...prev.aiAuditLog],
+            };
+            for (const audit of finalReply?.autoAppliedAudits ?? []) {
+              const after = (audit.after_snapshot ?? {}) as Record<string, unknown>;
+              if (after.biometrics && typeof after.biometrics === 'object') {
+                const bio = after.biometrics as AthleteBiometrics;
+                next = {
+                  ...next,
+                  biometrics: [bio, ...next.biometrics.slice(1)],
+                  habits: next.habits.map((h) =>
+                    h.habit_type === 'calorie_auto'
+                      ? { ...h, title: `Surplus ~${bio.daily_calorie_target.toLocaleString()} kcal`, target_numeric: bio.daily_calorie_target }
+                      : h.habit_type === 'protein_auto'
+                        ? { ...h, title: `Protein ~${bio.daily_protein_target_g}g+`, target_numeric: bio.daily_protein_target_g }
+                        : h
+                  ),
+                };
+              }
+              if (Array.isArray(after.budgetItems)) {
+                next = { ...next, budgetItems: after.budgetItems as BudgetItem[] };
+              }
+              if (Array.isArray(after.gearItems)) {
+                next = { ...next, gearItems: after.gearItems as typeof next.gearItems };
+              }
+              if (typeof after.coach_memory === 'string') {
+                next = { ...next, preferences: { ...next.preferences, coach_memory: after.coach_memory } };
+              }
+              if (after.extraFoodLog && typeof after.extraFoodLog === 'object') {
+                next = {
+                  ...next,
+                  extraFoodLogs: [after.extraFoodLog as typeof next.extraFoodLogs[number], ...next.extraFoodLogs],
+                };
+              }
+              const afterEx = Array.isArray(after.workout_exercises)
+                ? (after.workout_exercises as WorkoutExercise[])
+                : Array.isArray(after.workoutExercises)
+                  ? (after.workoutExercises as WorkoutExercise[])
+                  : null;
+              const afterDays = Array.isArray(after.workout_days)
+                ? (after.workout_days as WorkoutDay[])
+                : Array.isArray(after.workoutDays)
+                  ? (after.workoutDays as WorkoutDay[])
+                  : null;
+              if (afterEx) {
+                const hydratedEx = orderExercisesByQuality(
+                  afterEx.map((ex) => ({ ...ex, quality: ex.quality ?? inferExerciseQuality(ex.name) }))
+                );
+                const baseDays = afterDays ?? next.workoutDays;
+                const hydratedDays = baseDays.map((d) => {
+                  const dEx = hydratedEx.filter((ex) => ex.workout_day_id === d.id && ex.is_active);
+                  const prep = buildSessionPrepAndCooldown(d, dEx, next.preferences.weight_unit);
+                  return { ...d, warmup_blocks: prep.warmup, cooldown_blocks: prep.cooldown };
+                });
+                next = { ...next, workoutDays: hydratedDays, workoutExercises: hydratedEx };
+              }
+            }
+            return next;
+          });
+        }
+
+        if (onSentence) {
+          if (emittedSentenceCount === 0) {
+            emitSentence(finalText);
+          }
+        } else {
+          void playCoachVoiceReply(finalText, snapshotRef.current.preferences);
+        }
+        return true;
       } catch (err) {
-        const errMessage =
-          err instanceof Error && err.message
-            ? err.message
-            : 'Coach connection interrupted. Check network or Gemini API key.';
-        upsertAssistantMessage({ content: errMessage });
+        persistSnapshot((prev) => ({
+          ...prev,
+          aiMessages: prev.aiMessages.filter((m) => m.id !== assistantMsgId),
+        }));
+
+        const rawMsg = err instanceof Error ? err.message : '';
+        let code: CoachErrorState['code'] = 'server';
+        let errMessage = rawMsg || 'Coach connection interrupted. Tap Retry to try again.';
+
+        if (timedOut || (err instanceof Error && err.name === 'AbortError')) {
+          code = 'timeout';
+          errMessage = 'AI Coach timed out waiting for a response. Tap Retry to resend.';
+        } else if (
+          (typeof navigator !== 'undefined' && !navigator.onLine) ||
+          /failed to fetch|networkerror|network/i.test(rawMsg)
+        ) {
+          code = 'offline';
+          errMessage = 'Network connection lost. Check your connection and tap Retry.';
+        } else if (/429|rate limit|hourly/i.test(rawMsg)) {
+          code = 'rate_limit';
+        } else if (/empty response/i.test(rawMsg)) {
+          code = 'empty';
+        }
+
+        setCoachErrorsByMsgId((prev) => ({
+          ...prev,
+          [userMsg.id]: {
+            targetUserMsgId: userMsg.id,
+            prompt: trimmed,
+            images,
+            message: errMessage,
+            code,
+          },
+        }));
+        return false;
       } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        coachInFlightRef.current = false;
         setCoachBusy(false);
       }
     },
     [persistSnapshot, todayScore, todayNutrition, budgetTotals, applyLocalCoachTool]
   );
 
+  const retryCoachPrompt = useCallback(
+    async (override?: { userMsgId?: string; prompt?: string }) => {
+      const errorEntries = Object.values(coachErrorsRef.current);
+      const targetErr = override?.userMsgId
+        ? coachErrorsRef.current[override.userMsgId]
+        : errorEntries[errorEntries.length - 1];
+      const targetId = override?.userMsgId ?? targetErr?.targetUserMsgId;
+      const targetMsg = targetId
+        ? snapshotRef.current.aiMessages.find((m) => m.id === targetId && m.role === 'user')
+        : undefined;
+      const promptText = override?.prompt ?? targetErr?.prompt ?? targetMsg?.content ?? '';
+      if (!promptText.trim()) return;
+      await sendCoachPrompt(promptText, {
+        images: targetErr?.images,
+        retryUserMsgId: targetMsg?.id,
+      });
+    },
+    [sendCoachPrompt]
+  );
+
+  const dismissCoachError = useCallback((targetUserMsgId?: string) => {
+    setCoachErrorsByMsgId((prev) => {
+      if (targetUserMsgId) {
+        dismissedCoachErrIdsRef.current.add(targetUserMsgId);
+        if (!prev[targetUserMsgId]) return prev;
+        const next = { ...prev };
+        delete next[targetUserMsgId];
+        return next;
+      }
+      for (const id of Object.keys(prev)) {
+        dismissedCoachErrIdsRef.current.add(id);
+      }
+      return {};
+    });
+  }, []);
+
+  useEffect(() => {
+    if (loading || coachBusy || coachInFlightRef.current) return;
+    const msgs = snapshot.aiMessages;
+    const missingErrors: Record<string, CoachErrorState> = {};
+    for (let i = 0; i < msgs.length; i += 1) {
+      const msg = msgs[i];
+      if (msg.role !== 'user') continue;
+      const next = msgs[i + 1];
+      const hasReply = next?.role === 'assistant';
+      if (
+        !hasReply &&
+        !dismissedCoachErrIdsRef.current.has(msg.id) &&
+        !coachErrorsRef.current[msg.id]
+      ) {
+        missingErrors[msg.id] = {
+          targetUserMsgId: msg.id,
+          prompt: msg.content,
+          message: 'Previous request was interrupted before a reply arrived. Tap Retry to resend.',
+          code: 'interrupted',
+        };
+      }
+    }
+    if (Object.keys(missingErrors).length > 0) {
+      setCoachErrorsByMsgId((prev) => ({ ...prev, ...missingErrors }));
+    }
+  }, [loading, coachBusy, snapshot.aiMessages]);
+
   const confirmCoachAction = useCallback(
     async (messageId: string, action: ProposedCoachAction) => {
-      const auditEntry = applyLocalCoachTool(action.tool_name, action.args, 'confirm_first');
+      let auditEntry: AiAuditLogEntry;
+      try {
+        auditEntry = applyLocalCoachTool(action.tool_name, action.args, 'confirm_first');
+      } catch (validationErr) {
+        setCoachErrorsByMsgId((prev) => ({
+          ...prev,
+          [messageId]: {
+            targetUserMsgId: messageId,
+            prompt: '',
+            message:
+              validationErr instanceof Error
+                ? `Plan rejected before saving: ${validationErr.message}`
+                : 'Plan failed validation rules and was not saved.',
+            code: 'validation',
+          },
+        }));
+        return;
+      }
+
       persistSnapshot((prev) => ({
         ...prev,
         aiMessages: prev.aiMessages.map((m) =>
@@ -2660,7 +3001,38 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
           body: JSON.stringify(action),
         }).catch(() => null);
         const json = res ? await res.json().catch(() => null) : null;
-        if (res?.ok && json?.ok && json.data) {
+        if (!res?.ok || !json?.ok) {
+          // Never keep an invalid plan if server rejects confirmation
+          const beforeSnap = auditEntry.before_snapshot as {
+            workoutDays?: WorkoutDay[];
+            workoutExercises?: WorkoutExercise[];
+          };
+          persistSnapshot((prev) => ({
+            ...prev,
+            workoutDays: beforeSnap.workoutDays ?? prev.workoutDays,
+            workoutExercises: beforeSnap.workoutExercises ?? prev.workoutExercises,
+            aiAuditLog: prev.aiAuditLog.filter((a) => a.id !== auditEntry.id),
+            aiMessages: prev.aiMessages.map((m) =>
+              m.id === messageId
+                ? {
+                    ...m,
+                    applied_audit_ids: (m.applied_audit_ids ?? []).filter((id) => id !== auditEntry.id),
+                  }
+                : m
+            ),
+          }));
+          setCoachErrorsByMsgId((prev) => ({
+            ...prev,
+            [messageId]: {
+              targetUserMsgId: messageId,
+              prompt: '',
+              message: json?.error || 'Server rejected invalid plan change. Previous plan preserved.',
+              code: 'validation',
+            },
+          }));
+          return;
+        }
+        if (json.data) {
           const realAudit = json.data as AiAuditLogEntry;
           const after = (realAudit.after_snapshot ?? {}) as Record<string, unknown>;
           persistSnapshot((prev) => {
@@ -2766,6 +3138,7 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       if (snapshotRef.current.authenticated) {
         await fetch(`/api/coach/actions/${auditId}/undo`, { method: 'POST' }).catch(() => {});
         if (
+          entry.tool_name === 'update_workout_plan' ||
           entry.tool_name === 'apply_equipment_plan' ||
           entry.tool_name === 'apply_deload_week' ||
           entry.tool_name === 'auto_regenerate_plan'
@@ -2850,6 +3223,8 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       updatePreferences,
       updateExerciseConfig,
       logWorkoutSet,
+      unlogWorkoutSet,
+      todayWorkoutSession,
       swapWorkoutExercise,
       applyDeloadWeek,
       finishWorkoutSession,
@@ -2875,6 +3250,9 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       seedDefaultNotificationSchedules,
       sendCoachPrompt,
       sendCoachMessage: sendCoachPrompt,
+      retryCoachPrompt,
+      dismissCoachError,
+      coachErrorsByMsgId,
       confirmCoachAction,
       dismissCoachAction,
       undoCoachAudit,
@@ -2910,6 +3288,8 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       updatePreferences,
       updateExerciseConfig,
       logWorkoutSet,
+      unlogWorkoutSet,
+      todayWorkoutSession,
       swapWorkoutExercise,
       applyDeloadWeek,
       finishWorkoutSession,
@@ -2934,6 +3314,9 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       toggleNotificationSchedule,
       seedDefaultNotificationSchedules,
       sendCoachPrompt,
+      retryCoachPrompt,
+      dismissCoachError,
+      coachErrorsByMsgId,
       confirmCoachAction,
       dismissCoachAction,
       undoCoachAudit,

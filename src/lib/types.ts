@@ -46,8 +46,17 @@ export interface UserPreferences {
   rest_timer_notify_enabled?: boolean;
   available_equipment?: string[];
   reference_workout_split?: string;
+  training_profile?: TrainingProfileMetadata;
   has_byok_gemini_key?: boolean;
   updated_at?: string;
+}
+
+export interface TrainingProfileMetadata {
+  training_days_per_week?: number | null;
+  experience_level?: 'beginner' | 'intermediate' | 'advanced' | null;
+  injuries?: string | null;
+  session_length_minutes?: number | null;
+  equipment_confirmed?: boolean;
 }
 
 export interface WarmupDrillItem {
@@ -140,6 +149,8 @@ export interface WorkoutExercise {
   custom_increment_kg: number | null;
   current_working_weight_kg: number;
   rest_seconds: number;
+  target_rir?: string | null;
+  progression_rule?: string | null;
   form_cue: string | null;
   sort_order: number;
   is_active: boolean;
@@ -250,6 +261,25 @@ export interface NotificationSchedule {
   enabled: boolean;
 }
 
+export interface WorkoutPlanProposalPreview {
+  operation_mode: 'replace_split' | 'patch_split';
+  split_label: string;
+  changes: string[];
+  days_summary: Array<{
+    day_of_week: number;
+    day_label: string;
+    session_name: string;
+    session_type: SessionType;
+    exercise_count: number;
+    total_sets: number;
+    est_minutes: number;
+  }>;
+  weekly_muscle_sets: Record<string, number>;
+  effort_rule: string;
+  progression_rule: string;
+  history_preserved: boolean;
+}
+
 export interface ProposedCoachAction {
   proposal_id: string;
   tool_name: string;
@@ -257,6 +287,7 @@ export interface ProposedCoachAction {
   rationale: string;
   before_label: string;
   after_label: string;
+  preview?: WorkoutPlanProposalPreview;
   args: Record<string, unknown>;
 }
 

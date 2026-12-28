@@ -53,6 +53,7 @@ export async function GET(request: Request) {
       { data: workoutDays },
       { data: workoutExercises },
       { data: recentSetsRaw },
+      { data: todayWorkoutSessions },
       { data: weeklyMilestones },
       { data: mealBlocks },
       { data: mealCompletions },
@@ -122,10 +123,17 @@ export async function GET(request: Request) {
         .order('sort_order'),
       supabase
         .from('workout_sets')
-        .select('id, exercise_id, set_number, weight_kg, reps_completed, rpe, is_pr, created_at, workout_sessions(session_date)')
+        .select('id, exercise_id, set_number, weight_kg, reps_completed, rpe, is_pr, created_at, workout_sessions(session_date), workout_exercises(name)')
         .eq('user_id', user.id)
         .order('created_at', { ascending: false })
-        .limit(30),
+        .limit(120),
+      supabase
+        .from('workout_sessions')
+        .select('id, session_date, notes, overload_achieved, completed_at')
+        .eq('user_id', user.id)
+        .eq('session_date', today)
+        .order('completed_at', { ascending: false })
+        .limit(1),
       supabase
         .from('weekly_milestones')
         .select('id, user_id, week_number, weigh_in_date, morning_weight_kg, target_weight_kg, weekly_change_kg, status, hit_overload, budget_adhered, top_pr_note')
@@ -260,12 +268,15 @@ export async function GET(request: Request) {
       const sessionRel = Array.isArray(row.workout_sessions)
         ? row.workout_sessions[0]
         : (row.workout_sessions as { session_date?: string } | null);
+      const exRel = Array.isArray(row.workout_exercises)
+        ? row.workout_exercises[0]
+        : (row.workout_exercises as { name?: string } | null);
       const sessionDate =
         sessionRel?.session_date ?? String(row.created_at ?? today).slice(0, 10);
       return {
         id: row.id,
         exercise_id: row.exercise_id,
-        exercise_name: exerciseNameById.get(row.exercise_id),
+        exercise_name: exRel?.name ?? exerciseNameById.get(row.exercise_id),
         session_date: sessionDate,
         set_number: Number(row.set_number),
         weight_kg: Number(row.weight_kg),
@@ -350,6 +361,7 @@ export async function GET(request: Request) {
         workoutDays: normalizedWorkoutDays,
         workoutExercises: normalizedExercises,
         recentWorkoutSets,
+        todayWorkoutSession: todayWorkoutSessions?.[0] ?? null,
         weeklyMilestones: weeklyMilestones ?? [],
         mealBlocks: mealBlocks ?? [],
         completedMealBlockIds: (mealCompletions ?? []).map((m) => m.block_id),

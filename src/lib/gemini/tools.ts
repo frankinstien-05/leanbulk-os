@@ -2,8 +2,14 @@ import { Type, type FunctionDeclaration } from '@google/genai';
 import { z } from 'zod';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { EquipmentDaySchema } from './equipment-vision';
+import { createDefaultSnapshot } from '@/lib/seed/default-snapshot';
 import { buildSessionPrepAndCooldown, inferExerciseQuality, orderExercisesByQuality } from '@/lib/training-engine';
-import type { ProposedCoachAction } from '@/lib/types';
+import {
+  applyAndValidateWorkoutPlanUpdate,
+  classifyTrackedMuscle,
+  type NormalizedUpdateWorkoutPlanArgs,
+} from '@/lib/workout-plan-validator';
+import type { ProposedCoachAction, WorkoutDay, WorkoutExercise } from '@/lib/types';
 
 export const READ_ONLY_TOOLS = new Set([
   'get_recent_checkins',
@@ -184,17 +190,34 @@ export const COACH_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: 'update_workout_plan',
     description:
-      'Modify exercises, sets, reps, weights, swaps, or rebuild training days in the athlete workout split immediately.',
+      'Replace the weekly split (operation_mode="replace_split") OR surgically patch specific exercises/days (operation_mode="patch_split"). All rules (5-8 exercises/day, 10-16 hard sets/muscle/week over 2+ sessions, <=10 sets/muscle/session, no duplicates, rep ranges, rest_seconds, target_rir 1-3, progression_rule) are strictly validated in server code before approval.',
     parameters: {
       type: Type.OBJECT,
       properties: {
+        operation_mode: {
+          type: Type.STRING,
+          description:
+            'Use "replace_split" when creating a full new 2-6 day split (clears non-training days to rest); use "patch_split" when swapping one exercise, adding arm volume, or shortening a single day.',
+        },
+        training_days_per_week: {
+          type: Type.INTEGER,
+          description: 'Number of active lifting/training days per week (2..6) when replacing split.',
+        },
+        session_length_minutes: {
+          type: Type.INTEGER,
+          description: 'Target session duration cap in minutes (e.g., 35, 45, 60, 75).',
+        },
+        injuries: {
+          type: Type.STRING,
+          description: 'Reported injury constraints or "none".',
+        },
         day_of_week: {
           type: Type.INTEGER,
           description: 'Optional target weekday (0=Sun..6=Sat) when editing specific exercises.',
         },
         changes: {
           type: Type.ARRAY,
-          description: 'Surgical per-exercise changes (add, update, swap, remove).',
+          description: 'Surgical per-exercise changes (add, update, swap, remove) for patch_split.',
           items: {
             type: Type.OBJECT,
             properties: {
@@ -209,6 +232,8 @@ export const COACH_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
               custom_increment_kg: { type: Type.NUMBER },
               current_working_weight_kg: { type: Type.NUMBER },
               rest_seconds: { type: Type.INTEGER },
+              target_rir: { type: Type.STRING, description: 'Effort e.g. "1-2 RIR" or "2-3 RIR"' },
+              progression_rule: { type: Type.STRING, description: 'Rule for adding weight or reps over time' },
               form_cue: { type: Type.STRING },
               day_of_week: { type: Type.INTEGER },
             },
@@ -217,13 +242,13 @@ export const COACH_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
         },
         days: {
           type: Type.ARRAY,
-          description: 'Optional full/partial day definitions to replace days in the weekly split.',
+          description: 'Training days to build or replace. Include ALL 2-6 training days for replace_split.',
           items: {
             type: Type.OBJECT,
             properties: {
               day_of_week: { type: Type.INTEGER },
               session_name: { type: Type.STRING },
-              session_type: { type: Type.STRING },
+              session_type: { type: Type.STRING, description: 'lifting | athletic | active_rest | full_rest' },
               notes: { type: Type.STRING },
               exercises: {
                 type: Type.ARRAY,
@@ -231,14 +256,17 @@ export const COACH_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
                   type: Type.OBJECT,
                   properties: {
                     name: { type: Type.STRING },
-                    quality: { type: Type.STRING },
+                    quality: { type: Type.STRING, description: 'power | strength | hypertrophy | mobility' },
                     target_sets: { type: Type.INTEGER },
                     rep_min: { type: Type.INTEGER },
                     rep_max: { type: Type.INTEGER },
                     custom_increment_kg: { type: Type.NUMBER },
                     current_working_weight_kg: { type: Type.NUMBER },
+                    rest_seconds: { type: Type.INTEGER },
+                    target_rir: { type: Type.STRING, description: '1-2 RIR or 2-3 RIR' },
+                    progression_rule: { type: Type.STRING, description: 'Double progression rule' },
                   },
-                  required: ['name', 'target_sets', 'rep_min', 'rep_max'],
+                  required: ['name', 'target_sets', 'rep_min', 'rep_max', 'rest_seconds', 'target_rir', 'progression_rule'],
                 },
               },
             },
@@ -313,14 +341,30 @@ export const WorkoutChangeItemSchema = z.object({
     ),
   current_working_weight_kg: z.number().min(0).max(500).optional(),
   rest_seconds: z.number().int().min(15).max(600).optional(),
+  target_rir: z.string().max(40).nullable().optional(),
+  progression_rule: z.string().max(240).nullable().optional(),
   form_cue: z.string().max(240).optional(),
   day_of_week: z.number().int().min(0).max(6).optional(),
 });
 
+const ValidatedPlanDaySchema = EquipmentDaySchema.extend({
+  exercises: z.array(
+    EquipmentDaySchema.shape.exercises.element.extend({
+      rest_seconds: z.number().int().min(15).max(600).optional(),
+      target_rir: z.string().max(40).nullable().optional(),
+      progression_rule: z.string().max(240).nullable().optional(),
+    })
+  ).max(10),
+});
+
 export const UpdateWorkoutPlanArgsSchema = z.object({
+  operation_mode: z.enum(['replace_split', 'patch_split']).optional(),
+  training_days_per_week: z.number().int().min(1).max(7).optional(),
+  session_length_minutes: z.number().int().min(10).max(180).optional(),
+  injuries: z.string().max(300).optional(),
   day_of_week: z.number().int().min(0).max(6).optional(),
   changes: z.array(WorkoutChangeItemSchema).optional(),
-  days: z.array(EquipmentDaySchema).min(1).max(7).optional(),
+  days: z.array(ValidatedPlanDaySchema).min(1).max(7).optional(),
   reason: z.string().min(2).max(500),
 });
 
@@ -439,6 +483,12 @@ export function normalizeUpdateWorkoutPlanArgs(raw: Record<string, unknown>): Re
             }
           : {}),
         ...(ch.rest_seconds != null ? { rest_seconds: coerceClampedInt(ch.rest_seconds, 90, 15, 600) } : {}),
+        ...(typeof ch.target_rir === 'string' && ch.target_rir.trim()
+          ? { target_rir: ch.target_rir.trim().slice(0, 40) }
+          : {}),
+        ...(typeof ch.progression_rule === 'string' && ch.progression_rule.trim()
+          ? { progression_rule: ch.progression_rule.trim().slice(0, 240) }
+          : {}),
         ...(typeof ch.form_cue === 'string' && ch.form_cue.trim()
           ? { form_cue: ch.form_cue.trim().slice(0, 240) }
           : {}),
@@ -472,6 +522,15 @@ export function normalizeUpdateWorkoutPlanArgs(raw: Record<string, unknown>): Re
               0,
               Math.min(500, Number(ex.current_working_weight_kg) || 0)
             ),
+            ...(ex.rest_seconds != null
+              ? { rest_seconds: coerceClampedInt(ex.rest_seconds, 90, 15, 600) }
+              : {}),
+            ...(typeof ex.target_rir === 'string' && ex.target_rir.trim()
+              ? { target_rir: ex.target_rir.trim().slice(0, 40) }
+              : {}),
+            ...(typeof ex.progression_rule === 'string' && ex.progression_rule.trim()
+              ? { progression_rule: ex.progression_rule.trim().slice(0, 240) }
+              : {}),
           };
         });
       return {
@@ -483,12 +542,28 @@ export function normalizeUpdateWorkoutPlanArgs(raw: Record<string, unknown>): Re
       };
     });
 
+  const opModeRaw = String(raw.operation_mode ?? '').trim().toLowerCase();
+  const operation_mode =
+    opModeRaw === 'replace_split' || opModeRaw === 'patch_split'
+      ? opModeRaw
+      : undefined;
+
   const reasonStr =
     typeof raw.reason === 'string' && raw.reason.trim().length >= 2
       ? raw.reason.trim().slice(0, 500)
       : 'Updated workout split via AI Performance Coach.';
 
   return {
+    ...(operation_mode ? { operation_mode } : {}),
+    ...(raw.training_days_per_week != null
+      ? { training_days_per_week: coerceClampedInt(raw.training_days_per_week, 4, 1, 7) }
+      : {}),
+    ...(raw.session_length_minutes != null
+      ? { session_length_minutes: coerceClampedInt(raw.session_length_minutes, 60, 10, 180) }
+      : {}),
+    ...(typeof raw.injuries === 'string' && raw.injuries.trim()
+      ? { injuries: raw.injuries.trim().slice(0, 300) }
+      : {}),
     ...(dow !== undefined ? { day_of_week: dow } : {}),
     ...(changes && changes.length > 0 ? { changes } : {}),
     ...(days && days.length > 0 ? { days: days.slice(0, 7) } : {}),
@@ -706,18 +781,52 @@ export function buildProposedActionFromToolCall(
   }
 
   if (toolName === 'update_workout_plan') {
-    const normalized = normalizeUpdateWorkoutPlanArgs(args);
+    const normalized = normalizeUpdateWorkoutPlanArgs(args) as unknown as NormalizedUpdateWorkoutPlanArgs;
     const parsed = UpdateWorkoutPlanArgsSchema.parse(normalized);
-    const labelSummary = parsed.days
-      ? `${parsed.days.length} day(s) updated`
-      : `${parsed.changes?.length ?? 1} exercise update(s)`;
+
+    const baseFallback =
+      !Array.isArray(contextSnapshot.workoutDays) || !Array.isArray(contextSnapshot.workoutExercises)
+        ? createDefaultSnapshot('preview-user')
+        : null;
+    const currentDays = Array.isArray(contextSnapshot.workoutDays)
+      ? (contextSnapshot.workoutDays as WorkoutDay[])
+      : baseFallback!.workoutDays;
+    const currentExercises = Array.isArray(contextSnapshot.workoutExercises)
+      ? (contextSnapshot.workoutExercises as WorkoutExercise[])
+      : baseFallback!.workoutExercises;
+    const prefsObj = (contextSnapshot.preferences as Record<string, unknown> | undefined) ?? {};
+    const tp = (prefsObj.training_profile as Record<string, unknown> | undefined) ?? {};
+
+    const evaluated = applyAndValidateWorkoutPlanUpdate({
+      userId: String(prefsObj.user_id ?? currentDays[0]?.user_id ?? 'preview-user'),
+      currentDays,
+      currentExercises,
+      args: parsed as NormalizedUpdateWorkoutPlanArgs,
+      defaultIncrementKg: Number(prefsObj.default_weight_increment_kg ?? 2.5),
+      weightUnit: (prefsObj.weight_unit as 'kg' | 'lb' | undefined) ?? 'kg',
+      sessionLengthMinutes:
+        parsed.session_length_minutes ??
+        (typeof tp.session_length_minutes === 'number' ? tp.session_length_minutes : null),
+      injuries: parsed.injuries ?? (typeof tp.injuries === 'string' ? tp.injuries : null),
+      expectedTrainingDays: parsed.training_days_per_week ?? null,
+    });
+
+    if (!evaluated.validation.valid) {
+      throw new Error(evaluated.validation.violations.join(' | '));
+    }
+
+    const labelSummary = evaluated.preview.split_label;
     return {
       proposal_id: crypto.randomUUID(),
       tool_name: toolName,
       title: 'Update Workout Program',
       rationale: parsed.reason,
-      before_label: 'Active Workout Split',
+      before_label:
+        evaluated.operationMode === 'replace_split'
+          ? `${currentDays.filter((d) => d.session_type === 'lifting' || d.session_type === 'athletic').length}-Day Current Split`
+          : 'Active Workout Split',
       after_label: labelSummary,
+      preview: evaluated.preview,
       args: parsed as unknown as Record<string, unknown>,
     };
   }
@@ -731,6 +840,94 @@ export function buildProposedActionFromToolCall(
     after_label: '+Extra Food Entry',
     args,
   };
+}
+
+/**
+ * Produces a detailed diagnostic of a rejected `update_workout_plan` attempt
+ * (computed day counts, est minutes, per-muscle weekly totals, and exact deltas needed)
+ * so Gemini can repair arithmetic violations deterministically on retry.
+ */
+export function buildWorkoutPlanValidationDiagnostic(
+  rawArgs: Record<string, unknown>,
+  contextSnapshot: Record<string, unknown>
+): string {
+  try {
+    const normalized = normalizeUpdateWorkoutPlanArgs(rawArgs) as unknown as NormalizedUpdateWorkoutPlanArgs;
+    const parsed = UpdateWorkoutPlanArgsSchema.parse(normalized);
+    const baseFallback =
+      !Array.isArray(contextSnapshot.workoutDays) || !Array.isArray(contextSnapshot.workoutExercises)
+        ? createDefaultSnapshot('preview-user')
+        : null;
+    const currentDays = Array.isArray(contextSnapshot.workoutDays)
+      ? (contextSnapshot.workoutDays as WorkoutDay[])
+      : baseFallback!.workoutDays;
+    const currentExercises = Array.isArray(contextSnapshot.workoutExercises)
+      ? (contextSnapshot.workoutExercises as WorkoutExercise[])
+      : baseFallback!.workoutExercises;
+    const prefsObj = (contextSnapshot.preferences as Record<string, unknown> | undefined) ?? {};
+    const tp = (prefsObj.training_profile as Record<string, unknown> | undefined) ?? {};
+
+    const evaluated = applyAndValidateWorkoutPlanUpdate({
+      userId: String(prefsObj.user_id ?? currentDays[0]?.user_id ?? 'preview-user'),
+      currentDays,
+      currentExercises,
+      args: parsed as NormalizedUpdateWorkoutPlanArgs,
+      defaultIncrementKg: Number(prefsObj.default_weight_increment_kg ?? 2.5),
+      weightUnit: (prefsObj.weight_unit as 'kg' | 'lb' | undefined) ?? 'kg',
+      sessionLengthMinutes:
+        parsed.session_length_minutes ??
+        (typeof tp.session_length_minutes === 'number' ? tp.session_length_minutes : null),
+      injuries: parsed.injuries ?? (typeof tp.injuries === 'string' ? tp.injuries : null),
+      expectedTrainingDays: parsed.training_days_per_week ?? null,
+    });
+
+    const byMuscleExercises: Record<string, string[]> = {
+      chest: [],
+      back: [],
+      shoulders: [],
+      quads: [],
+      hamstrings: [],
+      arms: [],
+    };
+
+    const dayLines = evaluated.validation.daySummaries
+      .filter((d) => d.sessionType === 'lifting' || d.sessionType === 'athletic')
+      .map((d) => {
+        const dayObj = evaluated.nextDays.find((nd) => nd.day_of_week === d.dayOfWeek);
+        const exList = evaluated.nextExercises
+          .filter((ex) => ex.is_active && ex.workout_day_id === dayObj?.id)
+          .map((ex) => {
+            const m = classifyTrackedMuscle(ex.name);
+            if (m in byMuscleExercises) {
+              byMuscleExercises[m].push(`${ex.name} (${d.dayLabel}, ${ex.target_sets}s)`);
+            }
+            return `${ex.name} [${m}] (${ex.target_sets}s)`;
+          })
+          .join(', ');
+        return `  * ${d.dayLabel} [${d.sessionName}]: ${d.exerciseCount} ex, ${d.totalSets} sets, ~${d.estMinutes}m -> ${exList}`;
+      })
+      .join('\n');
+
+    const muscleLines = Object.entries(evaluated.validation.weeklyMuscleSets)
+      .map(([m, total]) => {
+        const sess = evaluated.validation.muscleSessions[m as keyof typeof evaluated.validation.muscleSessions] ?? 0;
+        const mappedList = byMuscleExercises[m]?.length ? ` | mapped: ${byMuscleExercises[m].join('; ')}` : ' | mapped: NONE';
+        const status =
+          total < 10
+            ? `LOW (add +${10 - total}..+${14 - total} sets)${mappedList}`
+            : total > 16
+              ? `HIGH (trim -${total - 16}..-${total - 12} sets)${mappedList}`
+              : sess < 2
+                ? `SPREAD ACROSS 2+ DAYS${mappedList}`
+                : 'OK (DO NOT CHANGE)';
+        return `  * ${m}: ${total} sets / ${sess} days -> ${status}`;
+      })
+      .join('\n');
+
+    return `Your last draft breakdown:\nDays:\n${dayLines}\nWeekly muscle sets (target 10-16 each, 2+ days):\n${muscleLines}`;
+  } catch {
+    return '';
+  }
 }
 
 export async function applyCoachServerMutation(
@@ -949,8 +1146,9 @@ export async function applyCoachServerMutation(
   }
 
   if (toolName === 'update_workout_plan') {
-    const valid = UpdateWorkoutPlanArgsSchema.parse(normalizeUpdateWorkoutPlanArgs(args));
-    const [{ data: prevDays }, { data: prevExercises }] = await Promise.all([
+    const normalized = normalizeUpdateWorkoutPlanArgs(args) as unknown as NormalizedUpdateWorkoutPlanArgs;
+    const valid = UpdateWorkoutPlanArgsSchema.parse(normalized);
+    const [{ data: prevDays }, { data: prevExercises }, { data: prefsRow }] = await Promise.all([
       supabase
         .from('workout_days')
         .select('*')
@@ -962,199 +1160,156 @@ export async function applyCoachServerMutation(
         .eq('user_id', userId)
         .eq('is_active', true)
         .order('sort_order', { ascending: true }),
+      supabase
+        .from('user_preferences')
+        .select('default_weight_increment_kg, weight_unit, coach_memory')
+        .eq('user_id', userId)
+        .maybeSingle(),
     ]);
+
+    const evaluated = applyAndValidateWorkoutPlanUpdate({
+      userId,
+      currentDays: (prevDays ?? []) as WorkoutDay[],
+      currentExercises: (prevExercises ?? []) as WorkoutExercise[],
+      args: valid as NormalizedUpdateWorkoutPlanArgs,
+      defaultIncrementKg: Number(prefsRow?.default_weight_increment_kg ?? 2.5),
+      weightUnit: (prefsRow?.weight_unit as 'kg' | 'lb' | undefined) ?? 'kg',
+      sessionLengthMinutes: valid.session_length_minutes ?? null,
+      injuries: valid.injuries ?? null,
+      expectedTrainingDays: valid.training_days_per_week ?? null,
+    });
+
+    if (!evaluated.validation.valid) {
+      throw new Error(`Plan validation failed: ${evaluated.validation.violations.join('; ')}`);
+    }
 
     const beforeSnapshot = {
       workout_days: prevDays ?? [],
       workout_exercises: prevExercises ?? [],
     };
 
-    const touchedDays = new Set<number>();
-
-    if (valid.days && valid.days.length > 0) {
-      const { data: upsertedDays, error: dayErr } = await supabase
-        .from('workout_days')
-        .upsert(
-          valid.days.map((d) => ({
-            user_id: userId,
-            day_of_week: d.day_of_week,
-            session_name: d.session_name,
-            session_type: d.session_type,
-            notes: d.notes ?? '',
-          })),
-          { onConflict: 'user_id,day_of_week' }
-        )
-        .select('*');
-
-      if (dayErr) throw new Error(dayErr.message);
-
-      const dayIdByDow = new Map<number, string>();
-      for (const row of upsertedDays ?? []) {
-        dayIdByDow.set(Number(row.day_of_week), String(row.id));
-        touchedDays.add(Number(row.day_of_week));
-      }
-
-      const affectedDayIds = [...dayIdByDow.values()];
-      if (affectedDayIds.length > 0) {
-        const { error: deactErr } = await supabase
-          .from('workout_exercises')
-          .update({ is_active: false })
-          .eq('user_id', userId)
-          .in('workout_day_id', affectedDayIds)
-          .eq('is_active', true);
-        if (deactErr) throw new Error(deactErr.message);
-      }
-
-      const inserts: Array<Record<string, unknown>> = [];
-      for (const d of valid.days) {
-        const wdId = dayIdByDow.get(d.day_of_week);
-        if (!wdId) continue;
-        const ordered = orderExercisesByQuality(d.exercises);
-        ordered.forEach((ex, idx) => {
-          const quality = ex.quality ?? inferExerciseQuality(ex.name);
-          inserts.push({
-            user_id: userId,
-            workout_day_id: wdId,
-            name: ex.name,
-            quality,
-            target_sets: ex.target_sets,
-            rep_min: ex.rep_min,
-            rep_max: Math.max(ex.rep_min, ex.rep_max),
-            rep_unit: 'reps',
-            custom_increment_kg: ex.custom_increment_kg ?? null,
-            current_working_weight_kg: ex.current_working_weight_kg ?? 0,
-            rest_seconds: quality === 'power' ? 90 : quality === 'strength' ? 150 : 75,
-            form_cue: null,
-            sort_order: idx + 1,
-            is_active: true,
+    const daysToUpsert =
+      evaluated.operationMode === 'replace_split'
+        ? evaluated.nextDays
+        : evaluated.nextDays.filter((nd) => {
+            const old = (prevDays ?? []).find((pd) => pd.day_of_week === nd.day_of_week);
+            return !old || old.session_name !== nd.session_name || old.session_type !== nd.session_type || old.notes !== nd.notes;
           });
-        });
 
-        const prep = buildSessionPrepAndCooldown(
-          { day_of_week: d.day_of_week, session_name: d.session_name, session_type: d.session_type },
-          ordered as never
-        );
-        await supabase
-          .from('workout_days')
-          .update({ warmup_blocks: prep.warmup, cooldown_blocks: prep.cooldown })
-          .eq('id', wdId)
-          .eq('user_id', userId)
-          .then(() => undefined, () => undefined);
-      }
-      if (inserts.length > 0) {
-        const { error: insErr } = await supabase.from('workout_exercises').insert(inserts);
-        if (insErr) throw new Error(insErr.message);
+    const { data: upsertedDays, error: dayErr } =
+      daysToUpsert.length > 0
+        ? await supabase
+            .from('workout_days')
+            .upsert(
+              daysToUpsert.map((d) => ({
+                user_id: userId,
+                day_of_week: d.day_of_week,
+                session_name: d.session_name,
+                session_type: d.session_type,
+                notes: d.notes ?? '',
+              })),
+              { onConflict: 'user_id,day_of_week' }
+            )
+            .select('*')
+        : { data: prevDays ?? [], error: null };
+
+    if (dayErr) throw new Error(dayErr.message);
+
+    const dbDayByDow = new Map<number, string>();
+    for (const row of prevDays ?? []) {
+      dbDayByDow.set(Number(row.day_of_week), String(row.id));
+    }
+    for (const row of upsertedDays ?? []) {
+      dbDayByDow.set(Number(row.day_of_week), String(row.id));
+    }
+
+    // Deactivate retired/swapped/replaced exercises (NEVER delete rows so workout_sets history stays intact)
+    if (evaluated.deactivatedExerciseIds.length > 0) {
+      const { error: deactErr } = await supabase
+        .from('workout_exercises')
+        .update({ is_active: false })
+        .eq('user_id', userId)
+        .in('id', evaluated.deactivatedExerciseIds);
+      if (deactErr) throw new Error(deactErr.message);
+    }
+
+    const prevExById = new Map((prevExercises ?? []).map((e) => [String(e.id), e]));
+    const nextDayDowById = new Map(evaluated.nextDays.map((d) => [d.id, d.day_of_week]));
+
+    const updatesToExisting: WorkoutExercise[] = [];
+    const insertsNew: Array<Record<string, unknown>> = [];
+
+    for (const ex of evaluated.nextExercises) {
+      if (!ex.is_active) continue;
+      const dow = nextDayDowById.get(ex.workout_day_id);
+      const dbWorkoutDayId = dow !== undefined ? dbDayByDow.get(dow) ?? ex.workout_day_id : ex.workout_day_id;
+
+      if (prevExById.has(ex.id)) {
+        updatesToExisting.push(ex);
+      } else {
+        insertsNew.push({
+          user_id: userId,
+          workout_day_id: dbWorkoutDayId,
+          name: ex.name,
+          quality: ex.quality ?? inferExerciseQuality(ex.name),
+          target_sets: ex.target_sets,
+          rep_min: ex.rep_min,
+          rep_max: Math.max(ex.rep_min, ex.rep_max),
+          rep_unit: ex.rep_unit ?? 'reps',
+          custom_increment_kg: ex.custom_increment_kg ?? null,
+          current_working_weight_kg: ex.current_working_weight_kg ?? 0,
+          rest_seconds: ex.rest_seconds,
+          form_cue: ex.form_cue ?? null,
+          sort_order: ex.sort_order,
+          is_active: true,
+        });
       }
     }
 
-    if (valid.changes && valid.changes.length > 0) {
-      const daysById = new Map((prevDays ?? []).map((d) => [String(d.id), d]));
-      const dayByDow = new Map((prevDays ?? []).map((d) => [Number(d.day_of_week), d]));
-      const defaultTargetDow = valid.day_of_week ?? 1;
-
-      const findBestExerciseMatch = (rawName: string, requestedDow?: number) => {
-        const lowerName = rawName.toLowerCase();
-        const tokens = lowerName.split(/\s+/).filter((t) => t.length >= 3);
-        const candidates = (prevExercises ?? []).filter((e) => {
-          if (requestedDow !== undefined) {
-            const exDay = daysById.get(String(e.workout_day_id));
-            return Number(exDay?.day_of_week) === requestedDow;
-          }
-          return true;
-        });
-        const exact = candidates.find(
-          (e) => e.name.toLowerCase().includes(lowerName) || lowerName.includes(e.name.toLowerCase())
-        );
-        if (exact) return exact;
-        if (tokens.length > 0) {
-          const tokenMatch = candidates.find((e) =>
-            tokens.some((tok) => e.name.toLowerCase().includes(tok))
-          );
-          if (tokenMatch) return tokenMatch;
-        }
-        if (requestedDow !== undefined) {
-          return (prevExercises ?? []).find(
-            (e) => e.name.toLowerCase().includes(lowerName) || lowerName.includes(e.name.toLowerCase())
-          );
-        }
-        return undefined;
-      };
-
-      for (const ch of valid.changes) {
-        const targetDow = ch.day_of_week ?? defaultTargetDow;
-        const targetDay = dayByDow.get(targetDow) ?? prevDays?.[0];
-        const matchEx = findBestExerciseMatch(ch.name, ch.day_of_week);
-
-        if (ch.action === 'remove' && matchEx) {
-          const { error: remErr } = await supabase
-            .from('workout_exercises')
-            .update({ is_active: false })
-            .eq('id', matchEx.id)
-            .eq('user_id', userId);
-          if (remErr) throw new Error(remErr.message);
-          const exDay = daysById.get(String(matchEx.workout_day_id));
-          if (exDay) touchedDays.add(Number(exDay.day_of_week));
-        } else if ((ch.action === 'update' || ch.action === 'swap') && matchEx) {
-          const nextName = ch.new_name?.trim() || ch.name.trim();
-          const nextQuality = ch.quality ?? inferExerciseQuality(nextName);
-          const { error: updErr } = await supabase
+    if (updatesToExisting.length > 0) {
+      await Promise.all(
+        updatesToExisting.map(async (ex) => {
+          const { error: uErr } = await supabase
             .from('workout_exercises')
             .update({
-              name: nextName,
-              quality: nextQuality,
-              ...(typeof ch.target_sets === 'number' ? { target_sets: ch.target_sets } : {}),
-              ...(typeof ch.rep_min === 'number' ? { rep_min: ch.rep_min } : {}),
-              ...(typeof ch.rep_max === 'number' ? { rep_max: ch.rep_max } : {}),
-              ...(ch.rep_unit ? { rep_unit: ch.rep_unit } : {}),
-              ...(ch.custom_increment_kg !== undefined ? { custom_increment_kg: ch.custom_increment_kg } : {}),
-              ...(typeof ch.current_working_weight_kg === 'number'
-                ? { current_working_weight_kg: ch.current_working_weight_kg }
-                : {}),
-              ...(typeof ch.rest_seconds === 'number' ? { rest_seconds: ch.rest_seconds } : {}),
-              ...(ch.form_cue ? { form_cue: ch.form_cue } : {}),
+              quality: ex.quality ?? inferExerciseQuality(ex.name),
+              target_sets: ex.target_sets,
+              rep_min: ex.rep_min,
+              rep_max: Math.max(ex.rep_min, ex.rep_max),
+              rest_seconds: ex.rest_seconds,
+              form_cue: ex.form_cue ?? null,
+              sort_order: ex.sort_order,
             })
-            .eq('id', matchEx.id)
+            .eq('id', ex.id)
             .eq('user_id', userId);
-          if (updErr) throw new Error(updErr.message);
-          const exDay = daysById.get(String(matchEx.workout_day_id));
-          if (exDay) touchedDays.add(Number(exDay.day_of_week));
-        } else if ((ch.action === 'add' || ch.action === 'swap') && targetDay) {
-          const nextName = (ch.new_name ?? ch.name).trim();
-          const nextQuality = ch.quality ?? inferExerciseQuality(nextName);
-          const siblingCount = (prevExercises ?? []).filter(
-            (e) => String(e.workout_day_id) === String(targetDay.id)
-          ).length;
-          const { error: addErr } = await supabase.from('workout_exercises').insert({
-            user_id: userId,
-            workout_day_id: targetDay.id,
-            name: nextName,
-            quality: nextQuality,
-            target_sets: ch.target_sets ?? 3,
-            rep_min: ch.rep_min ?? (nextQuality === 'power' ? 4 : nextQuality === 'strength' ? 5 : 8),
-            rep_max: ch.rep_max ?? (nextQuality === 'power' ? 6 : nextQuality === 'strength' ? 8 : 12),
-            rep_unit: ch.rep_unit ?? 'reps',
-            custom_increment_kg:
-              ch.custom_increment_kg !== undefined
-                ? ch.custom_increment_kg
-                : nextQuality === 'power'
-                  ? null
-                  : 2.5,
-            current_working_weight_kg: ch.current_working_weight_kg ?? 0,
-            rest_seconds: ch.rest_seconds ?? (nextQuality === 'power' ? 90 : nextQuality === 'strength' ? 150 : 75),
-            form_cue: ch.form_cue ?? null,
-            sort_order: siblingCount + 1,
-            is_active: true,
-          });
-          if (addErr) throw new Error(addErr.message);
-          touchedDays.add(Number(targetDay.day_of_week));
-        }
-      }
+          if (uErr) throw new Error(uErr.message);
+        })
+      );
+    }
+
+    if (insertsNew.length > 0) {
+      const { error: insErr } = await supabase.from('workout_exercises').insert(insertsNew);
+      if (insErr) throw new Error(insErr.message);
     }
 
     const [{ data: afterDays }, { data: afterExercises }] = await Promise.all([
       supabase.from('workout_days').select('*').eq('user_id', userId).order('day_of_week', { ascending: true }),
       supabase.from('workout_exercises').select('*').eq('user_id', userId).eq('is_active', true).order('sort_order', { ascending: true }),
     ]);
+
+    for (const d of afterDays ?? []) {
+      const dEx = (afterExercises ?? []).filter((e) => String(e.workout_day_id) === String(d.id));
+      const prep = buildSessionPrepAndCooldown(
+        { day_of_week: d.day_of_week, session_name: d.session_name, session_type: d.session_type },
+        dEx as never
+      );
+      await supabase
+        .from('workout_days')
+        .update({ warmup_blocks: prep.warmup, cooldown_blocks: prep.cooldown })
+        .eq('id', d.id)
+        .eq('user_id', userId)
+        .then(() => undefined, () => undefined);
+    }
 
     return {
       beforeSnapshot,

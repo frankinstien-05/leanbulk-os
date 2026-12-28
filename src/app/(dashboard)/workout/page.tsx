@@ -31,6 +31,12 @@ import {
   inferExerciseQuality,
   orderExercisesByQuality,
 } from '@/lib/training-engine';
+import {
+  MAJOR_MUSCLES,
+  buildDefaultProgressionRule,
+  computeWeeklyMuscleMetrics,
+  inferDefaultRir,
+} from '@/lib/workout-plan-validator';
 import { evaluateDoubleProgression } from '@/lib/scoring';
 import {
   dispatchRestTimerNotification,
@@ -40,10 +46,25 @@ import {
   unlockAudioContext,
 } from '@/lib/sound-haptics';
 import {
+  loadWorkoutWeeklyLogStore,
+  loadWorkoutWeeklyLogStoreSync,
+  saveWorkoutDateSession,
+} from '@/lib/offline-queue';
+import {
+  getActiveCycleDateForWeekday,
+  getLocalIsoDate,
+  getWeekdayForIsoDate,
+  resolveSetsForExerciseOnDate,
+  type PersistedSetEntry,
+  type ResolvedSetRow,
+  type WorkoutDateSessionLog,
+} from '@/lib/workout-logs';
+import {
   displayWeightToKg,
   formatWeight,
   kgToDisplayWeight,
   resolveOverloadIncrementKg,
+  roundTo,
 } from '@/lib/units';
 
 interface LocalSetState {
@@ -63,6 +84,8 @@ export default function WorkoutPage() {
     updatePreferences,
     updateExerciseConfig,
     logWorkoutSet,
+    unlogWorkoutSet,
+    todayWorkoutSession,
     swapWorkoutExercise,
     applyDeloadWeek,
     finishWorkoutSession,
@@ -70,23 +93,57 @@ export default function WorkoutPage() {
   const prefersReduced = useReducedMotion();
   const prefs = snapshot.preferences;
 
-  const todayDow = new Date(`${snapshot.todayDate}T12:00:00Z`).getUTCDay();
-  const [selectedDow, setSelectedDow] = useState<number>(todayDow);
-  const [setsByEx, setSetsByEx] = useState<Record<string, LocalSetState[]>>({});
-  const [acceptedPrEx, setAcceptedPrEx] = useState<Record<string, number>>({});
+  const [todayLocalIso, setTodayLocalIso] = useState<string>(() => snapshot.todayDate);
+  const initialDow = getWeekdayForIsoDate(snapshot.todayDate);
+  const [selectedDow, setSelectedDow] = useState<number>(initialDow);
+  const [sessionsByDate, setSessionsByDate] = useState<Record<string, WorkoutDateSessionLog>>({});
+  const [workoutHydrated, setWorkoutHydrated] = useState(false);
+  const [finishingSession, setFinishingSession] = useState(false);
   const [sessionLoggedMsg, setSessionLoggedMsg] = useState<string | null>(null);
+  const [inputWarning, setInputWarning] = useState<string | null>(null);
+  const [editingWeightCell, setEditingWeightCell] = useState<{ key: string; raw: string } | null>(null);
   const [editingIncExId, setEditingIncExId] = useState<string | null>(null);
   const [customIncInput, setCustomIncInput] = useState('');
   const [plateCalcOpenByEx, setPlateCalcOpenByEx] = useState<Record<string, boolean>>({});
   const [swapOpenExId, setSwapOpenExId] = useState<string | null>(null);
   const [deloadApplying, setDeloadApplying] = useState(false);
   const [deloadAppliedMsg, setDeloadAppliedMsg] = useState<string | null>(null);
-  const [checkedPrepIds, setCheckedPrepIds] = useState<Record<string, boolean>>({});
   const [splitConfigOpen, setSplitConfigOpen] = useState(false);
   const [equipmentDraft, setEquipmentDraft] = useState<string[]>(
     prefs.available_equipment ?? ['barbell', 'dumbbells', 'bench', 'cable', 'pullup_bar', 'kettlebell', 'plyo_box', 'jump_rope']
   );
   const [referenceSplitDraft, setReferenceSplitDraft] = useState(prefs.reference_workout_split ?? '');
+
+  const selectedDowRef = useRef(selectedDow);
+  selectedDowRef.current = selectedDow;
+  const todayLocalIsoRef = useRef(todayLocalIso);
+  todayLocalIsoRef.current = todayLocalIso;
+  const sessionsByDateRef = useRef(sessionsByDate);
+  sessionsByDateRef.current = sessionsByDate;
+  const activeCycleDate = useMemo(
+    () => getActiveCycleDateForWeekday(selectedDow, todayLocalIso),
+    [selectedDow, todayLocalIso]
+  );
+  const activeDateSession = sessionsByDate[activeCycleDate] ?? null;
+  const checkedPrepIds = activeDateSession?.checkedPrepIds ?? {};
+  const acceptedPrEx = activeDateSession?.acceptedPrEx ?? {};
+  const finishedSession = activeDateSession?.finishedSession ?? null;
+
+  const lastSetToggleAtRef = useRef<Record<string, number>>({});
+  const setSyncTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const pendingSetSyncPayloadsRef = useRef<
+    Record<string, { exerciseId: string; setNumber: number; weightKg: number; repsCompleted: number; rpe: number; sessionDate: string }>
+  >({});
+  const finishingRef = useRef(false);
+  const warningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevDraftUserIdRef = useRef<string>(snapshot.userId);
+  const userPickedDowRef = useRef(false);
+  const lastMonotonicMsRef = useRef(0);
+  const nextMonotonicMs = () => {
+    const next = Math.max(Date.now(), lastMonotonicMsRef.current + 1);
+    lastMonotonicMsRef.current = next;
+    return next;
+  };
 
   // Timestamp-based Rest timer state (survives background/throttle + WakeLock + Audio unlock)
   const [selectedPresetSec, setSelectedPresetSec] = useState<number>(90);
@@ -262,67 +319,207 @@ export default function WorkoutPage() {
     [snapshot.recentWorkoutSets, snapshot.recentCheckins, snapshot.workoutExercises]
   );
 
-  const prevExerciseSigRef = useRef<Record<string, string>>({});
-  useEffect(() => {
-    const nextSig: Record<string, string> = {};
-    for (const ex of snapshot.workoutExercises) {
-      nextSig[ex.id] = `${ex.name}|${ex.target_sets}|${ex.rep_min}|${ex.current_working_weight_kg}`;
-    }
-    const prevSig = prevExerciseSigRef.current;
-    prevExerciseSigRef.current = nextSig;
+  function showInputWarning(msg: string) {
+    setInputWarning(msg);
+    if (warningTimerRef.current) clearTimeout(warningTimerRef.current);
+    warningTimerRef.current = setTimeout(() => setInputWarning(null), 3500);
+  }
 
-    setSetsByEx((prev) => {
-      if (Object.keys(prev).length === 0) return prev;
-      let changed = false;
-      const next: Record<string, LocalSetState[]> = {};
-      for (const [exId, rows] of Object.entries(prev)) {
-        const exerciseUpdated = !nextSig[exId] || (prevSig[exId] !== undefined && prevSig[exId] !== nextSig[exId]);
-        if (exerciseUpdated && !rows.some((r) => r.done)) {
-          changed = true;
-          continue;
-        }
-        next[exId] = rows;
+  function updateDateSession(
+    dateKey: string,
+    updater: (prevSession: WorkoutDateSessionLog) => WorkoutDateSessionLog,
+    dowOverride?: number
+  ) {
+    const prevMap = sessionsByDateRef.current;
+    const stamp = nextMonotonicMs();
+    const baseSession: WorkoutDateSessionLog = prevMap[dateKey] ?? {
+      date: dateKey,
+      exerciseSets: {},
+      checkedPrepIds: {},
+      acceptedPrEx: {},
+      finishedSession: null,
+      updatedAt: stamp,
+    };
+    const nextSession: WorkoutDateSessionLog = {
+      ...updater(baseSession),
+      date: dateKey,
+      updatedAt: stamp,
+    };
+    const nextMap = { ...prevMap, [dateKey]: nextSession };
+    sessionsByDateRef.current = nextMap;
+    setSessionsByDate(nextMap);
+    void saveWorkoutDateSession(
+      snapshot.userId,
+      nextSession,
+      dowOverride ?? selectedDowRef.current,
+      todayLocalIsoRef.current
+    );
+  }
+
+  function flushPendingSetSync(onlyKey?: string, keepalive = false) {
+    const keys = onlyKey
+      ? pendingSetSyncPayloadsRef.current[onlyKey]
+        ? [onlyKey]
+        : []
+      : Object.keys(pendingSetSyncPayloadsRef.current);
+    for (const key of keys) {
+      if (setSyncTimersRef.current[key]) {
+        clearTimeout(setSyncTimersRef.current[key]);
+        delete setSyncTimersRef.current[key];
       }
-      return changed ? next : prev;
-    });
-  }, [snapshot.workoutExercises]);
+      const payload = pendingSetSyncPayloadsRef.current[key];
+      delete pendingSetSyncPayloadsRef.current[key];
+      if (payload) {
+        void logWorkoutSet({ ...payload, keepalive });
+      }
+    }
+  }
 
-  function getExerciseSets(
-    exId: string,
-    targetSets: number,
-    defaultWeightKg: number,
-    defaultReps: number
-  ): LocalSetState[] {
-    const existing = setsByEx[exId];
-    if (existing && existing.length === targetSets) return existing;
-    return Array.from({ length: targetSets }, () => ({
-      weightKg: defaultWeightKg,
-      reps: defaultReps,
-      rpe: '8',
-      done: false,
-    }));
+  // Flush pending debounced weight/reps/RPE edits before pagehide/unload so rapid reload never drops them
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onUnloadOrHide = () => {
+      flushPendingSetSync(undefined, true);
+    };
+    const onVisChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingSetSync(undefined, true);
+      }
+    };
+    window.addEventListener('pagehide', onUnloadOrHide);
+    window.addEventListener('beforeunload', onUnloadOrHide);
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      window.removeEventListener('pagehide', onUnloadOrHide);
+      window.removeEventListener('beforeunload', onUnloadOrHide);
+      document.removeEventListener('visibilitychange', onVisChange);
+      flushPendingSetSync(undefined, true);
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Hydrate multi-day local workout logs + resolve browser local calendar date
+  useEffect(() => {
+    let active = true;
+    const localToday = getLocalIsoDate();
+    todayLocalIsoRef.current = localToday;
+    setTodayLocalIso(localToday);
+    const localTodayDow = getWeekdayForIsoDate(localToday);
+
+    const userChanged = prevDraftUserIdRef.current !== snapshot.userId;
+    prevDraftUserIdRef.current = snapshot.userId;
+    if (userChanged) {
+      for (const key of Object.keys(setSyncTimersRef.current)) {
+        clearTimeout(setSyncTimersRef.current[key]);
+        delete setSyncTimersRef.current[key];
+      }
+      pendingSetSyncPayloadsRef.current = {};
+      sessionsByDateRef.current = {};
+      setSessionsByDate({});
+    }
+
+    const syncStore = loadWorkoutWeeklyLogStoreSync(snapshot.userId);
+    if (Object.keys(syncStore.sessionsByDate).length > 0) {
+      const merged = { ...syncStore.sessionsByDate, ...sessionsByDateRef.current };
+      sessionsByDateRef.current = merged;
+      setSessionsByDate(merged);
+    }
+    if (!userPickedDowRef.current) {
+      const nextDow =
+        typeof syncStore.selectedDow === 'number' && syncStore.selectedDowDate === localToday
+          ? syncStore.selectedDow
+          : localTodayDow;
+      selectedDowRef.current = nextDow;
+      setSelectedDow(nextDow);
+    }
+    setWorkoutHydrated(true);
+
+    void loadWorkoutWeeklyLogStore(snapshot.userId).then((idbStore) => {
+      if (!active) return;
+      const merged: Record<string, WorkoutDateSessionLog> = { ...idbStore.sessionsByDate };
+      for (const [dKey, sVal] of Object.entries(sessionsByDateRef.current)) {
+        const prevVal = merged[dKey];
+        if (!prevVal || (sVal.updatedAt ?? 0) >= (prevVal.updatedAt ?? 0)) {
+          merged[dKey] = sVal;
+        }
+      }
+      sessionsByDateRef.current = merged;
+      setSessionsByDate(merged);
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [snapshot.userId]);
+
+  function getExerciseSets(ex: (typeof dayExercises)[number]): ResolvedSetRow[] {
+    return resolveSetsForExerciseOnDate({
+      exercise: ex,
+      cycleDate: activeCycleDate,
+      sessionsByDate,
+      recentWorkoutSets: snapshot.recentWorkoutSets ?? [],
+    });
   }
 
   function updateSet(
-    exId: string,
-    targetSets: number,
-    defaultWeightKg: number,
-    defaultReps: number,
+    ex: (typeof dayExercises)[number],
     setIdx: number,
-    patch: Partial<LocalSetState>
+    patch: Partial<LocalSetState>,
+    syncIfDone = false
   ) {
-    setSetsByEx((prev) => {
-      const current =
-        prev[exId] ??
-        Array.from({ length: targetSets }, () => ({
-          weightKg: defaultWeightKg,
-          reps: defaultReps,
-          rpe: '8',
-          done: false,
-        }));
-      const next = current.map((s, idx) => (idx === setIdx ? { ...s, ...patch } : s));
-      return { ...prev, [exId]: next };
+    const cycleDate = getActiveCycleDateForWeekday(selectedDowRef.current, todayLocalIsoRef.current);
+    const currentResolved = resolveSetsForExerciseOnDate({
+      exercise: ex,
+      cycleDate,
+      sessionsByDate: sessionsByDateRef.current,
+      recentWorkoutSets: snapshot.recentWorkoutSets ?? [],
     });
+
+    const nowMs = nextMonotonicMs();
+    const nextPersisted: PersistedSetEntry[] = currentResolved.map((s, idx) => ({
+      setNumber: idx + 1,
+      weightKg: idx === setIdx && patch.weightKg !== undefined ? patch.weightKg : s.weightKg,
+      reps: idx === setIdx && patch.reps !== undefined ? patch.reps : s.reps,
+      rpe: idx === setIdx && patch.rpe !== undefined ? patch.rpe : s.rpe,
+      done: idx === setIdx && patch.done !== undefined ? patch.done : s.done,
+      updatedAt: idx === setIdx ? nowMs : nowMs - 1,
+    }));
+
+    updateDateSession(cycleDate, (prevSess) => ({
+      ...prevSess,
+      exerciseSets: {
+        ...prevSess.exerciseSets,
+        [ex.id]: {
+          name: ex.name,
+          targetSets: ex.target_sets,
+          sets: nextPersisted,
+        },
+      },
+    }));
+
+    const updatedRow = nextPersisted[setIdx];
+    const syncKey = `${cycleDate}:${ex.id}:${setIdx}`;
+    if (syncIfDone && updatedRow?.done) {
+      pendingSetSyncPayloadsRef.current[syncKey] = {
+        exerciseId: ex.id,
+        setNumber: setIdx + 1,
+        weightKg: updatedRow.weightKg,
+        repsCompleted: updatedRow.reps,
+        rpe: Number(updatedRow.rpe) || 8,
+        sessionDate: cycleDate,
+      };
+      if (setSyncTimersRef.current[syncKey]) {
+        clearTimeout(setSyncTimersRef.current[syncKey]);
+      }
+      setSyncTimersRef.current[syncKey] = setTimeout(() => {
+        flushPendingSetSync(syncKey, false);
+      }, 250);
+    } else if (updatedRow && !updatedRow.done) {
+      if (setSyncTimersRef.current[syncKey]) {
+        clearTimeout(setSyncTimersRef.current[syncKey]);
+        delete setSyncTimersRef.current[syncKey];
+      }
+      delete pendingSetSyncPayloadsRef.current[syncKey];
+    }
   }
 
   function startRest(seconds: number) {
@@ -380,7 +577,6 @@ export default function WorkoutPage() {
     setDeloadApplying(true);
     try {
       await applyDeloadWeek(fatigueAssessment.suggestedDeloadPct || 10);
-      setSetsByEx({});
       setDeloadAppliedMsg(`-${fatigueAssessment.suggestedDeloadPct || 10}% DELOAD APPLIED ACROSS LIFTS`);
     } finally {
       setDeloadApplying(false);
@@ -390,18 +586,45 @@ export default function WorkoutPage() {
   const mm = String(Math.floor(restSeconds / 60)).padStart(2, '0');
   const ss = String(restSeconds % 60).padStart(2, '0');
 
+  const isSessionFinishedToday = Boolean(
+    finishedSession ||
+      (todayWorkoutSession?.notes && todayWorkoutSession.session_date === activeCycleDate)
+  );
+
   async function handleFinishSession() {
-    if (!activeDay) return;
-    const overloadCount = Object.keys(acceptedPrEx).length;
-    await finishWorkoutSession(activeDay.session_name, overloadCount);
-    setSessionLoggedMsg('SESSION LOGGED • +25 XP AWARDED');
-    setTimeout(() => setSessionLoggedMsg(null), 4000);
+    if (!activeDay || finishingRef.current) return;
+    finishingRef.current = true;
+    setFinishingSession(true);
+    try {
+      const overloadCount = Object.keys(acceptedPrEx).length;
+      const cycleDate = getActiveCycleDateForWeekday(selectedDowRef.current, todayLocalIsoRef.current);
+      await finishWorkoutSession(activeDay.session_name, overloadCount, cycleDate);
+      const nextFinished = {
+        sessionName: activeDay.session_name,
+        overloadCount,
+        finishedAt: new Date().toISOString(),
+      };
+      updateDateSession(cycleDate, (prevSess) => ({
+        ...prevSess,
+        finishedSession: nextFinished,
+      }));
+      setSessionLoggedMsg('SESSION LOGGED • +25 XP AWARDED');
+      setTimeout(() => setSessionLoggedMsg(null), 4000);
+    } finally {
+      finishingRef.current = false;
+      setFinishingSession(false);
+    }
   }
 
   return (
     <AppShell title="WORKOUT LAB" subtitle="DOUBLE PROGRESSION ENGINE">
       {/* Weekly Split Selector Strip */}
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-1" role="tablist" aria-label="Weekly Split">
+      <div
+        className="flex items-center gap-1.5 overflow-x-auto pb-1"
+        role="tablist"
+        aria-label="Weekly Split"
+        data-workout-hydrated={workoutHydrated ? 'true' : 'false'}
+      >
         {orderedDays.map((day) => {
           const active = day.day_of_week === selectedDow;
           const shortName = day.session_name.split('(')[0].trim();
@@ -411,7 +634,22 @@ export default function WorkoutPage() {
               type="button"
               role="tab"
               aria-selected={active}
-              onClick={() => setSelectedDow(day.day_of_week)}
+              onClick={() => {
+                userPickedDowRef.current = true;
+                selectedDowRef.current = day.day_of_week;
+                setSelectedDow(day.day_of_week);
+                const cycle = getActiveCycleDateForWeekday(day.day_of_week, todayLocalIsoRef.current);
+                const store = loadWorkoutWeeklyLogStoreSync(snapshot.userId);
+                const existing = store.sessionsByDate[cycle] ?? {
+                  date: cycle,
+                  exerciseSets: {},
+                  checkedPrepIds: {},
+                  acceptedPrEx: {},
+                  finishedSession: null,
+                  updatedAt: nextMonotonicMs(),
+                };
+                void saveWorkoutDateSession(snapshot.userId, existing, day.day_of_week, todayLocalIsoRef.current);
+              }}
               className={`editorial-border shrink-0 px-3 py-1.5 rounded-sm font-mono text-label-sm uppercase ${
                 active
                   ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
@@ -423,6 +661,16 @@ export default function WorkoutPage() {
           );
         })}
       </div>
+
+      {inputWarning && (
+        <div
+          role="status"
+          aria-label="Workout input warning"
+          className="editorial-border rounded-sm bg-light-warn/20 dark:bg-dark-warn/20 px-3 py-2 font-mono text-label-sm text-light-on-surface dark:text-dark-on-surface"
+        >
+          {inputWarning}
+        </div>
+      )}
 
       {/* Fatigue & Auto-Deload Guardrail Banner */}
       <section
@@ -578,6 +826,26 @@ export default function WorkoutPage() {
           </button>
         </div>
 
+        <div
+          aria-label="Weekly Sets Per Muscle"
+          className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-light-border-ink/15 dark:border-dark-border-ink/25"
+        >
+          {(() => {
+            const metrics = computeWeeklyMuscleMetrics(
+              snapshot.workoutDays,
+              snapshot.workoutExercises
+            );
+            return MAJOR_MUSCLES.map((m) => (
+              <span
+                key={m}
+                className="editorial-border px-2 py-0.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-[11px] uppercase tabular-nums"
+              >
+                {m === 'shoulders' ? 'delts' : m}: {metrics.weeklySets[m]}s/wk
+              </span>
+            ));
+          })()}
+        </div>
+
         {splitConfigOpen && (
           <div className="pt-2 border-t border-light-border-ink/15 dark:border-dark-border-ink/25 flex flex-col gap-3">
             <div className="flex flex-wrap gap-1.5">
@@ -661,7 +929,13 @@ export default function WorkoutPage() {
                   type="button"
                   onClick={() => {
                     playHabitCheckSound(prefs.sound_enabled, prefs.haptics_enabled);
-                    setCheckedPrepIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }));
+                    updateDateSession(activeCycleDate, (prevSess) => ({
+                      ...prevSess,
+                      checkedPrepIds: {
+                        ...prevSess.checkedPrepIds,
+                        [item.id]: !prevSess.checkedPrepIds[item.id],
+                      },
+                    }));
                   }}
                   className="w-full py-2.5 px-1 flex items-center justify-between gap-2 text-left"
                 >
@@ -694,8 +968,17 @@ export default function WorkoutPage() {
         </section>
       )}
 
-      {/* Rest Day Card OR Exercises */}
-      {activeDay && (activeDay.session_type === 'active_rest' || activeDay.session_type === 'full_rest') ? (
+      {/* Rest Day Card OR Empty State OR Exercises */}
+      {!activeDay ? (
+        <section className="editorial-card rounded bg-light-surface dark:bg-dark-surface p-5 flex flex-col gap-2">
+          <span className="font-mono text-label-sm uppercase text-light-muted dark:text-dark-muted">
+            NO WORKOUT PLAN FOUND
+          </span>
+          <p className="font-body text-body-md text-light-muted dark:text-dark-muted">
+            Configure your equipment &amp; reference split above to generate a training program.
+          </p>
+        </section>
+      ) : activeDay.session_type === 'active_rest' || activeDay.session_type === 'full_rest' ? (
         <section className="editorial-card rounded bg-light-surface dark:bg-dark-surface p-5 flex flex-col gap-3">
           <span className="font-mono text-label-sm uppercase text-light-success dark:text-dark-success">
             RECOVERY PROTOCOL
@@ -705,6 +988,16 @@ export default function WorkoutPage() {
             {activeDay.notes}
           </p>
         </section>
+      ) : dayExercises.length === 0 ? (
+        <section className="editorial-card rounded bg-light-surface dark:bg-dark-surface p-5 flex flex-col gap-2">
+          <span className="font-mono text-label-sm uppercase text-light-muted dark:text-dark-muted">
+            NO EXERCISES SCHEDULED
+          </span>
+          <h2 className="font-headline text-headline-md uppercase">{activeDay.session_name}</h2>
+          <p className="font-body text-body-md text-light-muted dark:text-dark-muted">
+            No active exercises match this day. Adjust Equipment &amp; Split above or ask AI Coach to populate exercises.
+          </p>
+        </section>
       ) : (
         <div className="flex flex-col gap-4">
           {dayExercises.map((ex, idx) => {
@@ -712,7 +1005,7 @@ export default function WorkoutPage() {
               ex.custom_increment_kg,
               prefs.default_weight_increment_kg
             );
-            const sets = getExerciseSets(ex.id, ex.target_sets, ex.current_working_weight_kg, ex.rep_min);
+            const sets = getExerciseSets(ex);
             const doneSets = sets.filter((s) => s.done);
             const progression = evaluateDoubleProgression({
               sets: doneSets.map((s) => ({ reps_completed: s.reps, weight_kg: s.weightKg })),
@@ -728,6 +1021,7 @@ export default function WorkoutPage() {
             const plateBreakdown = calculateBarbellPlates(activeWeightKg, 20, prefs.weight_unit);
             const swapOpen = swapOpenExId === ex.id;
             const swapOptions = swapOpen ? getExerciseSwaps(ex.name) : [];
+            const firstHintSet = sets.find((s) => !s.done && s.hintWeightKg !== null && s.hintWeightKg > 0);
 
             return (
               <article
@@ -754,12 +1048,21 @@ export default function WorkoutPage() {
                         {ex.current_working_weight_kg > 0
                           ? formatWeight(ex.current_working_weight_kg, prefs.weight_unit)
                           : 'BODYWEIGHT'}{' '}
-                        • REST {autoRest}s
+                        • REST {ex.rest_seconds || autoRest}s • {ex.target_rir ?? inferDefaultRir(ex.quality)}
                       </span>
                     </div>
                     <h2 className="font-headline text-headline-md-mobile uppercase break-words">
                       {idx + 1}. {ex.name}
                     </h2>
+                    <p className="font-mono text-[11px] text-light-muted dark:text-dark-muted mt-0.5">
+                      {ex.progression_rule ??
+                        buildDefaultProgressionRule(ex, prefs.default_weight_increment_kg, prefs.weight_unit)}
+                    </p>
+                    {firstHintSet && firstHintSet.hintWeightKg !== null && (
+                      <p className="font-mono text-[11px] text-light-primary dark:text-dark-primary mt-0.5">
+                        LAST ({firstHintSet.hintDate}): {formatWeight(firstHintSet.hintWeightKg, prefs.weight_unit)} × {firstHintSet.hintReps ?? ex.rep_min} • NEW WEEK UNCHECKED
+                      </p>
+                    )}
                     {ex.form_cue && (
                       <p className="font-body text-body-md text-light-muted dark:text-dark-muted">
                         {ex.form_cue}
@@ -946,6 +1249,13 @@ export default function WorkoutPage() {
                     {sets.map((setItem, sIdx) => {
                       const dispWeight = kgToDisplayWeight(setItem.weightKg, prefs.weight_unit);
                       const dispStep = kgToDisplayWeight(incrementKg, prefs.weight_unit);
+                      const maxDispWeight = prefs.weight_unit === 'lb' ? 1102.3 : 500;
+                      const weightCellKey = `${activeCycleDate}:${ex.id}:${sIdx}`;
+                      const isEditingWeight = editingWeightCell?.key === weightCellKey;
+                      const hintDisp =
+                        setItem.hintWeightKg && setItem.hintWeightKg > 0
+                          ? roundTo(kgToDisplayWeight(setItem.hintWeightKg, prefs.weight_unit), 2)
+                          : null;
                       return (
                         <div
                           key={sIdx}
@@ -963,26 +1273,80 @@ export default function WorkoutPage() {
                             <button
                               type="button"
                               onClick={() => {
-                                const nextDisp = Math.max(0, dispWeight - dispStep);
-                                updateSet(ex.id, ex.target_sets, ex.current_working_weight_kg, ex.rep_min, sIdx, {
-                                  weightKg: displayWeightToKg(nextDisp, prefs.weight_unit),
-                                });
+                                const nextDisp = Math.max(0, roundTo(dispWeight - dispStep, 2));
+                                setEditingWeightCell(null);
+                                updateSet(
+                                  ex,
+                                  sIdx,
+                                  { weightKg: displayWeightToKg(nextDisp, prefs.weight_unit) },
+                                  true
+                                );
                               }}
                               aria-label="Decrease set weight"
                               className="border border-light-border-ink/30 dark:border-dark-border-ink/40 w-6 h-7 shrink-0 rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 font-mono text-label-sm"
                             >
                               -
                             </button>
-                            <span className="font-mono text-label-sm sm:text-mono-md tabular-nums flex-1 text-center min-w-0 truncate">
-                              {dispWeight.toFixed(1)}
-                            </span>
+                            <input
+                              type="number"
+                              inputMode="decimal"
+                              step="0.5"
+                              min={0}
+                              max={maxDispWeight}
+                              placeholder={hintDisp !== null ? `Last ${hintDisp}` : undefined}
+                              value={isEditingWeight ? editingWeightCell.raw : String(roundTo(dispWeight, 2))}
+                              onFocus={() =>
+                                setEditingWeightCell({
+                                  key: weightCellKey,
+                                  raw: String(roundTo(dispWeight, 2)),
+                                })
+                              }
+                              onChange={(e) => {
+                                const rawStr = e.target.value;
+                                if (rawStr === '') {
+                                  setEditingWeightCell({ key: weightCellKey, raw: '' });
+                                  updateSet(ex, sIdx, { weightKg: 0 }, true);
+                                  return;
+                                }
+                                const parsed = Number(rawStr);
+                                if (!Number.isFinite(parsed)) return;
+                                let clamped = parsed;
+                                if (parsed < 0) {
+                                  clamped = 0;
+                                  showInputWarning(`Weight cannot be negative — clamped to 0 ${prefs.weight_unit}.`);
+                                } else if (parsed > maxDispWeight) {
+                                  clamped = maxDispWeight;
+                                  showInputWarning(`Max weight is ${maxDispWeight} ${prefs.weight_unit} — clamped.`);
+                                }
+                                setEditingWeightCell({
+                                  key: weightCellKey,
+                                  raw: clamped !== parsed ? String(clamped) : rawStr,
+                                });
+                                updateSet(
+                                  ex,
+                                  sIdx,
+                                  { weightKg: roundTo(displayWeightToKg(clamped, prefs.weight_unit), 2) },
+                                  true
+                                );
+                              }}
+                              onBlur={() => {
+                                setEditingWeightCell(null);
+                                flushPendingSetSync(weightCellKey, false);
+                              }}
+                              aria-label={`Set ${sIdx + 1} weight`}
+                              className="border border-light-border-ink/30 dark:border-dark-border-ink/40 w-full min-w-0 h-7 text-center rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-mono text-label-sm sm:text-mono-md tabular-nums px-0.5 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                            />
                             <button
                               type="button"
                               onClick={() => {
-                                const nextDisp = dispWeight + dispStep;
-                                updateSet(ex.id, ex.target_sets, ex.current_working_weight_kg, ex.rep_min, sIdx, {
-                                  weightKg: displayWeightToKg(nextDisp, prefs.weight_unit),
-                                });
+                                const nextDisp = Math.min(maxDispWeight, roundTo(dispWeight + dispStep, 2));
+                                setEditingWeightCell(null);
+                                updateSet(
+                                  ex,
+                                  sIdx,
+                                  { weightKg: displayWeightToKg(nextDisp, prefs.weight_unit) },
+                                  true
+                                );
                               }}
                               aria-label="Increase set weight"
                               className="border border-light-border-ink/30 dark:border-dark-border-ink/40 w-6 h-7 shrink-0 rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 font-mono text-label-sm"
@@ -994,12 +1358,26 @@ export default function WorkoutPage() {
                           <div className="col-span-2 flex items-center justify-center">
                             <input
                               type="number"
+                              min={0}
+                              max={500}
                               value={setItem.reps}
-                              onChange={(e) =>
-                                updateSet(ex.id, ex.target_sets, ex.current_working_weight_kg, ex.rep_min, sIdx, {
-                                  reps: Math.max(0, Number(e.target.value) || 0),
-                                })
-                              }
+                              onChange={(e) => {
+                                const raw = Number(e.target.value);
+                                if (!Number.isFinite(raw)) {
+                                  updateSet(ex, sIdx, { reps: 0 }, true);
+                                  return;
+                                }
+                                let clamped = Math.round(raw);
+                                if (raw < 0) {
+                                  clamped = 0;
+                                  showInputWarning('Reps cannot be negative — clamped to 0.');
+                                } else if (raw > 500) {
+                                  clamped = 500;
+                                  showInputWarning('Max reps per set is 500 — clamped.');
+                                }
+                                updateSet(ex, sIdx, { reps: clamped }, true);
+                              }}
+                              onBlur={() => flushPendingSetSync(weightCellKey, false)}
                               aria-label={`Set ${sIdx + 1} reps`}
                               className="border border-light-border-ink/30 dark:border-dark-border-ink/40 w-11 h-7 text-center rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-mono text-label-sm sm:text-mono-md tabular-nums p-0"
                             />
@@ -1009,10 +1387,9 @@ export default function WorkoutPage() {
                             <select
                               value={setItem.rpe}
                               onChange={(e) =>
-                                updateSet(ex.id, ex.target_sets, ex.current_working_weight_kg, ex.rep_min, sIdx, {
-                                  rpe: e.target.value,
-                                })
+                                updateSet(ex, sIdx, { rpe: e.target.value }, true)
                               }
+                              onBlur={() => flushPendingSetSync(weightCellKey, false)}
                               aria-label={`Set ${sIdx + 1} RPE`}
                               className="border border-light-border-ink/30 dark:border-dark-border-ink/40 w-11 h-7 text-center rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-mono text-label-sm tabular-nums px-0.5"
                             >
@@ -1028,23 +1405,37 @@ export default function WorkoutPage() {
                             <button
                               type="button"
                               onClick={() => {
+                                const toggleKey = `${activeCycleDate}:${ex.id}:${sIdx}`;
+                                const now = Date.now();
+                                if (now - (lastSetToggleAtRef.current[toggleKey] ?? 0) < 350) {
+                                  return;
+                                }
+                                lastSetToggleAtRef.current[toggleKey] = now;
                                 const nextDone = !setItem.done;
-                                updateSet(ex.id, ex.target_sets, ex.current_working_weight_kg, ex.rep_min, sIdx, {
-                                  done: nextDone,
-                                });
+                                updateSet(ex, sIdx, { done: nextDone });
                                 if (nextDone) {
                                   playHabitCheckSound(prefs.sound_enabled, prefs.haptics_enabled);
-                                  startRest(suggestRestSeconds(ex.name));
+                                  startRest(ex.rest_seconds || suggestRestSeconds(ex.name));
                                   void logWorkoutSet({
                                     exerciseId: ex.id,
                                     setNumber: sIdx + 1,
                                     weightKg: setItem.weightKg,
                                     repsCompleted: setItem.reps,
                                     rpe: Number(setItem.rpe) || 8,
+                                    sessionDate: activeCycleDate,
+                                    keepalive: true,
+                                  });
+                                } else {
+                                  void unlogWorkoutSet({
+                                    exerciseId: ex.id,
+                                    setNumber: sIdx + 1,
+                                    sessionDate: activeCycleDate,
+                                    keepalive: true,
                                   });
                                 }
                               }}
                               aria-label={`Mark Set ${sIdx + 1} done`}
+                              aria-pressed={setItem.done}
                               className={`editorial-border w-8 h-7 rounded-sm flex items-center justify-center ${
                                 setItem.done
                                   ? 'bg-light-success text-light-on-success dark:bg-dark-success dark:text-dark-on-success'
@@ -1092,9 +1483,12 @@ export default function WorkoutPage() {
                           await updateExerciseConfig(ex.id, {
                             current_working_weight_kg: progression.suggestedWeightKg,
                           });
-                          setAcceptedPrEx((prev) => ({
-                            ...prev,
-                            [ex.id]: progression.suggestedWeightKg,
+                          updateDateSession(activeCycleDate, (prevSess) => ({
+                            ...prevSess,
+                            acceptedPrEx: {
+                              ...prevSess.acceptedPrEx,
+                              [ex.id]: progression.suggestedWeightKg,
+                            },
                           }));
                         }}
                         className="tactile-keycap shrink-0 px-3 py-1.5 rounded-sm bg-light-surface text-light-on-surface dark:bg-dark-surface dark:text-dark-on-surface font-mono text-label-sm uppercase"
@@ -1132,7 +1526,13 @@ export default function WorkoutPage() {
                   type="button"
                   onClick={() => {
                     playHabitCheckSound(prefs.sound_enabled, prefs.haptics_enabled);
-                    setCheckedPrepIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }));
+                    updateDateSession(activeCycleDate, (prevSess) => ({
+                      ...prevSess,
+                      checkedPrepIds: {
+                        ...prevSess.checkedPrepIds,
+                        [item.id]: !prevSess.checkedPrepIds[item.id],
+                      },
+                    }));
                   }}
                   className="w-full py-2 px-1 flex items-center justify-between gap-2 text-left"
                 >
@@ -1163,14 +1563,20 @@ export default function WorkoutPage() {
       {/* Finish Session CTA */}
       <button
         type="button"
+        disabled={finishingSession || !activeDay}
         onClick={handleFinishSession}
-        className={`tactile-keycap w-full py-3 rounded font-headline text-headline-md-mobile uppercase tracking-wider ${
-          sessionLoggedMsg
+        className={`tactile-keycap w-full py-3 rounded font-headline text-headline-md-mobile uppercase tracking-wider disabled:opacity-60 ${
+          sessionLoggedMsg || isSessionFinishedToday
             ? 'bg-light-success text-light-on-success dark:bg-dark-success dark:text-dark-on-success'
             : 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
         }`}
       >
-        {sessionLoggedMsg ?? 'FINISH SESSION (+25 XP)'}
+        {finishingSession
+          ? 'SAVING SESSION...'
+          : sessionLoggedMsg ??
+            (isSessionFinishedToday
+              ? 'SESSION LOGGED • +25 XP AWARDED'
+              : 'FINISH SESSION (+25 XP)')}
       </button>
     </AppShell>
   );

@@ -1,6 +1,6 @@
-import { Type } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import { z } from 'zod';
-import { generateWithFallback, getLowLatencyConfig } from './client';
+import { getLowLatencyConfig } from './client';
 import type { ExtraFoodItem } from '@/lib/types';
 
 export type FoodEstimateMode = 'log' | 'fridge_plan';
@@ -9,6 +9,24 @@ export interface FoodEstimateOptions {
   mode?: FoodEstimateMode;
   remainingKcal?: number;
   remainingProteinG?: number;
+}
+
+export const FAST_FOOD_PRIMARY_MODEL = 'gemini-flash-lite-latest';
+export const FAST_FOOD_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+const HEDGE_DELAY_MS = 1600;
+const IMAGE_HEDGE_DELAY_MS = 2200;
+const TOTAL_FOOD_TIMEOUT_MS = 9000;
+
+export class FoodAnalysisError extends Error {
+  statusCode: number;
+  retryable: boolean;
+
+  constructor(message: string, statusCode = 503, retryable = true) {
+    super(message);
+    this.name = 'FoodAnalysisError';
+    this.statusCode = statusCode;
+    this.retryable = retryable;
+  }
 }
 
 export const FoodEstimationSchema = z.object({
@@ -36,7 +54,7 @@ export const FoodEstimationSchema = z.object({
 
 export type FoodEstimationResult = z.infer<typeof FoodEstimationSchema>;
 
-const GEMINI_FOOD_RESPONSE_SCHEMA = {
+const GEMINI_LOG_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
   properties: {
     items: {
@@ -54,34 +72,51 @@ const GEMINI_FOOD_RESPONSE_SCHEMA = {
         required: ['name', 'quantity', 'kcal', 'protein_g', 'carbs_g', 'fat_g'],
       },
     },
-    total_kcal: { type: Type.NUMBER },
-    total_protein_g: { type: Type.NUMBER },
-    total_carbs_g: { type: Type.NUMBER },
-    total_fat_g: { type: Type.NUMBER },
     confidence: { type: Type.STRING },
     portion_note: { type: Type.STRING },
+  },
+  required: ['items', 'confidence'],
+};
+
+const GEMINI_FRIDGE_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    ...GEMINI_LOG_RESPONSE_SCHEMA.properties,
     suggestedMealName: { type: Type.STRING },
     prepSteps: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
     },
   },
-  required: ['items', 'total_kcal', 'total_protein_g', 'total_carbs_g', 'total_fat_g', 'confidence'],
+  required: ['items', 'confidence', 'suggestedMealName', 'prepSteps'],
 };
 
-const GEMINI_FRIDGE_RESPONSE_SCHEMA = {
-  ...GEMINI_FOOD_RESPONSE_SCHEMA,
-  required: [
-    'items',
-    'total_kcal',
-    'total_protein_g',
-    'total_carbs_g',
-    'total_fat_g',
-    'confidence',
-    'suggestedMealName',
-    'prepSteps',
-  ],
-};
+const textEstimateCache = new Map<string, { value: FoodEstimationResult; expiresAt: number }>();
+const CACHE_TTL_MS = 10 * 60 * 1000;
+const CACHE_MAX_ENTRIES = 100;
+
+function getCachedTextEstimate(key: string): FoodEstimationResult | null {
+  const hit = textEstimateCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    textEstimateCache.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+export function getCachedFoodTextEstimate(query: string): FoodEstimationResult | null {
+  const normalizedKey = `log:${query.trim().toLowerCase().replace(/\s+/g, ' ')}`;
+  return getCachedTextEstimate(normalizedKey);
+}
+
+function setCachedTextEstimate(key: string, value: FoodEstimationResult) {
+  if (textEstimateCache.size >= CACHE_MAX_ENTRIES) {
+    const oldestKey = textEstimateCache.keys().next().value;
+    if (oldestKey) textEstimateCache.delete(oldestKey);
+  }
+  textEstimateCache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
+}
 
 function sumItemsTotals(items: ExtraFoodItem[]) {
   return {
@@ -90,6 +125,144 @@ function sumItemsTotals(items: ExtraFoodItem[]) {
     total_carbs_g: Math.round(items.reduce((s, i) => s + i.carbs_g, 0) * 10) / 10,
     total_fat_g: Math.round(items.reduce((s, i) => s + i.fat_g, 0) * 10) / 10,
   };
+}
+
+function normalizeGeminiPayload(raw: Record<string, unknown>, isFridge: boolean): FoodEstimationResult {
+  const rawItems = Array.isArray(raw.items) ? raw.items : [];
+  const items: ExtraFoodItem[] = rawItems
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      name: String(item.name ?? '').trim() || 'Food item',
+      quantity: String(item.quantity ?? '').trim() || '1 serving',
+      kcal: Math.max(0, Math.round(Number(item.kcal) || 0)),
+      protein_g: Math.max(0, Math.round((Number(item.protein_g) || 0) * 10) / 10),
+      carbs_g: Math.max(0, Math.round((Number(item.carbs_g) || 0) * 10) / 10),
+      fat_g: Math.max(0, Math.round((Number(item.fat_g) || 0) * 10) / 10),
+    }));
+
+  const rawConf = typeof raw.confidence === 'string' ? raw.confidence.toLowerCase().trim() : 'medium';
+  const confidence: 'high' | 'medium' | 'low' =
+    rawConf === 'high' || rawConf === 'low' ? rawConf : 'medium';
+
+  const normalized: Record<string, unknown> = {
+    items,
+    ...sumItemsTotals(items),
+    confidence,
+    portion_note: typeof raw.portion_note === 'string' ? raw.portion_note.trim() : undefined,
+  };
+
+  if (isFridge) {
+    normalized.suggestedMealName =
+      typeof raw.suggestedMealName === 'string' ? raw.suggestedMealName.trim() : undefined;
+    normalized.prepSteps = Array.isArray(raw.prepSteps)
+      ? raw.prepSteps.map((s) => String(s).trim()).filter(Boolean)
+      : undefined;
+  }
+
+  return FoodEstimationSchema.parse(normalized);
+}
+
+function classifyGeminiError(err: unknown): FoodAnalysisError {
+  if (err instanceof FoodAnalysisError) return err;
+  const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
+  if (lower.includes('timeout') || lower.includes('timed out') || lower.includes('aborted')) {
+    return new FoodAnalysisError('Food analyzer timed out. Please retry.', 504, true);
+  }
+  if (msg.includes('429') || lower.includes('quota') || lower.includes('rate')) {
+    return new FoodAnalysisError('AI quota busy. Wait a moment and retry.', 429, true);
+  }
+  if (
+    msg.includes('503') ||
+    msg.includes('500') ||
+    msg.includes('404') ||
+    lower.includes('unavailable') ||
+    lower.includes('overloaded') ||
+    lower.includes('high demand') ||
+    lower.includes('fetch failed')
+  ) {
+    return new FoodAnalysisError('AI nutrition service temporarily busy. Tap Retry.', 503, true);
+  }
+  if (msg.includes('401') || msg.includes('403') || lower.includes('api key')) {
+    return new FoodAnalysisError('Invalid Gemini API key configuration.', 401, false);
+  }
+  return new FoodAnalysisError('Could not parse food nutrition response. Please retry.', 502, true);
+}
+
+async function callFastFoodModels<T>(
+  apiKey: string,
+  hedgeDelayMs: number,
+  runner: (ai: GoogleGenAI, model: string, abortSignal: AbortSignal) => Promise<T>
+): Promise<T> {
+  const ai = new GoogleGenAI({ apiKey });
+  const c1 = new AbortController();
+  const c2 = new AbortController();
+  let settled = false;
+  let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const overallTimeout = new Promise<never>((_, reject) => {
+    const t = setTimeout(() => {
+      if (!settled) {
+        c1.abort();
+        c2.abort();
+        reject(new FoodAnalysisError('Food analyzer timed out. Please retry.', 504, true));
+      }
+    }, TOTAL_FOOD_TIMEOUT_MS);
+    c1.signal.addEventListener('abort', () => {
+      if (settled) clearTimeout(t);
+    }, { once: true });
+  });
+
+  const runAttempt = (model: string, controller: AbortController) =>
+    Promise.race([
+      runner(ai, model, controller.signal),
+      new Promise<never>((_, reject) => {
+        controller.signal.addEventListener(
+          'abort',
+          () => reject(new FoodAnalysisError('Food analyzer timed out. Please retry.', 504, true)),
+          { once: true }
+        );
+      }),
+    ]);
+
+  let triggerBackupNow!: () => void;
+  const backupStartSignal = new Promise<void>((resolve) => {
+    triggerBackupNow = resolve;
+    hedgeTimer = setTimeout(resolve, hedgeDelayMs);
+  });
+
+  const primaryPromise = runAttempt(FAST_FOOD_PRIMARY_MODEL, c1).catch((err) => {
+    const classified = classifyGeminiError(err);
+    if (!classified.retryable) throw classified;
+    triggerBackupNow();
+    throw classified;
+  });
+
+  const backupPromise = backupStartSignal.then(() => {
+    if (settled) throw new FoodAnalysisError('Primary completed.', 200, false);
+    return runAttempt(FAST_FOOD_FALLBACK_MODEL, c2);
+  });
+
+  try {
+    const winner = await Promise.race([
+      Promise.any([primaryPromise, backupPromise]),
+      overallTimeout,
+    ]);
+    settled = true;
+    if (hedgeTimer) clearTimeout(hedgeTimer);
+    c1.abort();
+    c2.abort();
+    return winner;
+  } catch (err) {
+    settled = true;
+    if (hedgeTimer) clearTimeout(hedgeTimer);
+    c1.abort();
+    c2.abort();
+    if (err instanceof AggregateError && err.errors.length > 0) {
+      throw classifyGeminiError(err.errors[err.errors.length - 1]);
+    }
+    throw classifyGeminiError(err);
+  }
 }
 
 function buildFridgePlanFallback(
@@ -241,10 +414,10 @@ function deterministicFallbackEstimate(
 function buildGapInstruction(options?: FoodEstimateOptions): string {
   const parts: string[] = [];
   if (typeof options?.remainingKcal === 'number') {
-    parts.push(`Remaining daily calorie target: ~${Math.round(options.remainingKcal)} kcal.`);
+    parts.push(`Remaining calorie target: ~${Math.round(options.remainingKcal)} kcal.`);
   }
   if (typeof options?.remainingProteinG === 'number') {
-    parts.push(`Remaining daily protein target: ~${Math.round(options.remainingProteinG)}g protein.`);
+    parts.push(`Remaining protein target: ~${Math.round(options.remainingProteinG)}g.`);
   }
   return parts.join(' ');
 }
@@ -259,29 +432,38 @@ export async function estimateFoodFromText(
   }
 
   const isFridge = options?.mode === 'fridge_plan';
+  const normalizedKey = !isFridge ? `log:${query.trim().toLowerCase().replace(/\s+/g, ' ')}` : null;
+  if (normalizedKey) {
+    const cached = getCachedTextEstimate(normalizedKey);
+    if (cached) return cached;
+  }
+
   const gapContext = buildGapInstruction(options);
 
-  try {
-    return await generateWithFallback(apiKey, async (ai, model) => {
-      const prompt = isFridge
-        ? `You are a sports nutrition chef. Based on these available pantry/fridge ingredients or nutrition label details: "${query}". ${gapContext} Design ONE practical, fast high-protein meal combo (suggestedMealName) with 2-4 crisp prepSteps, plus exact portioned items array with kcal, protein_g, carbs_g, fat_g, totals, confidence, and portion_note.`
-        : `Estimate realistic nutrition macros for this meal/snack entry: "${query}". Break down into individual items with quantity, kcal, protein_g, carbs_g, fat_g, plus confidence (high|medium|low) and a short portion_note.`;
+  const result = await callFastFoodModels(apiKey, HEDGE_DELAY_MS, async (ai, model, abortSignal) => {
+    const prompt = isFridge
+      ? `Sports nutrition chef. Ingredients/label: "${query}". ${gapContext} Return ONE quick high-protein meal combo (suggestedMealName), 2-3 short prepSteps, portioned items (name, quantity, kcal, protein_g, carbs_g, fat_g), confidence (high|medium|low), and 1-sentence portion_note.`
+      : `Estimate realistic nutrition macros for: "${query}". Break into individual items (name, quantity, kcal, protein_g, carbs_g, fat_g), confidence (high|medium|low), and a brief 1-sentence portion_note.`;
 
-      const response = await ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: isFridge ? GEMINI_FRIDGE_RESPONSE_SCHEMA : GEMINI_FOOD_RESPONSE_SCHEMA,
-          ...getLowLatencyConfig(model),
-        },
-      });
-      const parsed = JSON.parse(response.text ?? '{}');
-      return FoodEstimationSchema.parse(parsed);
+    const response = await ai.models.generateContent({
+      model,
+      contents: prompt,
+      config: {
+        abortSignal,
+        temperature: 0.1,
+        responseMimeType: 'application/json',
+        responseSchema: isFridge ? GEMINI_FRIDGE_RESPONSE_SCHEMA : GEMINI_LOG_RESPONSE_SCHEMA,
+        ...getLowLatencyConfig(model),
+      },
     });
-  } catch {
-    return deterministicFallbackEstimate(query, options);
+    const parsed = JSON.parse(response.text ?? '{}') as Record<string, unknown>;
+    return normalizeGeminiPayload(parsed, isFridge);
+  });
+
+  if (normalizedKey) {
+    setCachedTextEstimate(normalizedKey, result);
   }
+  return result;
 }
 
 export async function estimateFoodFromImage(
@@ -301,46 +483,39 @@ export async function estimateFoodFromImage(
 
   const gapContext = buildGapInstruction(options);
 
-  try {
-    return await generateWithFallback(apiKey, async (ai, model) => {
-      const prompt = isFridge
-        ? `Inspect this fridge/pantry ingredients photo or nutrition facts label. ${
-            hint ? `User note: "${hint}". ` : ''
-          }${gapContext} If it is a nutrition label, scale serving size cleanly to help hit the remaining protein/calorie gap; if it is ingredients, combine visible items into ONE quick high-protein meal combo. Return strict JSON with suggestedMealName, prepSteps (2-4 concise steps), portioned items array, totals, confidence (high|medium|low), and portion_note.`
-        : `Analyze this meal photo and estimate itemized calories and macros (protein_g, carbs_g, fat_g).${
-            hint ? ` User portion hint: "${hint}".` : ''
-          } Return strict JSON with items, totals, confidence (high|medium|low), and portion_note.`;
+  return await callFastFoodModels(apiKey, IMAGE_HEDGE_DELAY_MS, async (ai, model, abortSignal) => {
+    const prompt = isFridge
+      ? `Inspect this fridge/pantry photo or nutrition label.${hint ? ` Note: "${hint}".` : ''} ${gapContext} Build ONE quick high-protein meal combo with suggestedMealName, 2-3 concise prepSteps, portioned items (name, quantity, kcal, protein_g, carbs_g, fat_g), confidence (high|medium|low), and 1-sentence portion_note.`
+      : `Analyze this meal photo and estimate realistic itemized calories and macros (name, quantity, kcal, protein_g, carbs_g, fat_g), confidence (high|medium|low), and a brief 1-sentence portion_note.${
+          hint ? ` Portion hint: "${hint}".` : ''
+        }`;
 
-      const response = await ai.models.generateContent({
-        model,
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              { text: prompt },
-              {
-                inlineData: {
-                  mimeType,
-                  data: imageBytes.toString('base64'),
-                },
+    const response = await ai.models.generateContent({
+      model,
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: prompt },
+            {
+              inlineData: {
+                mimeType,
+                data: imageBytes.toString('base64'),
               },
-            ],
-          },
-        ],
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: isFridge ? GEMINI_FRIDGE_RESPONSE_SCHEMA : GEMINI_FOOD_RESPONSE_SCHEMA,
-          ...getLowLatencyConfig(model),
+            },
+          ],
         },
-      });
-
-      const parsed = JSON.parse(response.text ?? '{}');
-      return FoodEstimationSchema.parse(parsed);
+      ],
+      config: {
+        abortSignal,
+        temperature: 0.1,
+        responseMimeType: 'application/json',
+        responseSchema: isFridge ? GEMINI_FRIDGE_RESPONSE_SCHEMA : GEMINI_LOG_RESPONSE_SCHEMA,
+        ...getLowLatencyConfig(model),
+      },
     });
-  } catch {
-    return deterministicFallbackEstimate(
-      hint || (isFridge ? 'eggs milk oats banana' : 'Plate of Indian meal with protein & rice'),
-      options
-    );
-  }
+
+    const parsed = JSON.parse(response.text ?? '{}') as Record<string, unknown>;
+    return normalizeGeminiPayload(parsed, isFridge);
+  });
 }

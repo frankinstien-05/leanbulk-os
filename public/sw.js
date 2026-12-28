@@ -1,4 +1,4 @@
-const CACHE_NAME = 'leanbulk-os-v5';
+const CACHE_NAME = 'leanbulk-os-v7';
 const STATIC_ASSETS = ['/login', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -23,8 +23,18 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
 
-  // Cache-first for immutable hashed Next chunks & PWA icons (0ms repeat load)
-  if (url.pathname.startsWith('/_next/static/') || url.pathname.startsWith('/icons/')) {
+  // Never intercept or cache Next.js chunks/HMR, RSC payloads, or localhost dev requests
+  if (
+    url.pathname.startsWith('/_next/') ||
+    url.searchParams.has('_rsc') ||
+    url.hostname === 'localhost' ||
+    url.hostname === '127.0.0.1'
+  ) {
+    return;
+  }
+
+  // Cache-first for PWA icons (0ms repeat load)
+  if (url.pathname.startsWith('/icons/')) {
     event.respondWith(
       caches.match(request).then(
         (cached) =>

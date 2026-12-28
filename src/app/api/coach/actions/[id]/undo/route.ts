@@ -155,9 +155,13 @@ export async function POST(
             .from('workout_exercises')
             .update({
               name: String(ex.name),
+              quality: String(ex.quality ?? 'hypertrophy'),
               target_sets: Number(ex.target_sets ?? 3),
               rep_min: Number(ex.rep_min ?? 8),
               rep_max: Number(ex.rep_max ?? 12),
+              rest_seconds: Number(ex.rest_seconds ?? 90),
+              form_cue: ex.form_cue != null ? String(ex.form_cue) : null,
+              sort_order: Number(ex.sort_order ?? 1),
               current_working_weight_kg: Number(ex.current_working_weight_kg ?? 0),
               is_active: Boolean(ex.is_active ?? true),
             })

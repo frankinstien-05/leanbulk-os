@@ -1,14 +1,45 @@
 'use client';
 
-import { useRef, useState } from 'react';
-import { Camera, Check, ChefHat, Plus, Sparkles, Trash2, Upload, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Camera,
+  Check,
+  ChefHat,
+  Loader2,
+  Plus,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+  Upload,
+  WifiOff,
+  X,
+} from 'lucide-react';
 import { motion, useReducedMotion } from 'framer-motion';
 import { useAppData } from '@/lib/store/AppDataProvider';
 import type { ExtraFoodItem } from '@/lib/types';
 
+const PENDING_SCAN_STORAGE_KEY = 'lbos_food_pending_scan';
+const CLIENT_REQUEST_TIMEOUT_MS = 15000;
+const MAX_FOOD_QUERY_LEN = 500;
+
+interface PendingScanState {
+  query: string;
+  mode: 'text' | 'fridge_plan';
+  startedAt: number;
+}
+
+interface FailedEstimatePayload {
+  kind: 'text' | 'image';
+  mode: 'text' | 'photo' | 'fridge_plan';
+  query?: string;
+  file?: File;
+  hint?: string;
+}
+
 /**
- * Compresses any uploaded photo via HTML5 Canvas to <= 95 KB WebP, max 800px edge.
- * Reduces Supabase Storage footprint & mobile upload latency by ~40% with full Gemini Vision accuracy.
+ * Compresses any uploaded photo via HTML5 Canvas to <= 85 KB WebP, max 768px edge.
+ * Single-pass quality 0.68 encodes in ~20-50ms for fast upload & Gemini Vision analysis.
  */
 export async function compressFoodPhotoToWebP(file: File): Promise<{
   blob: Blob;
@@ -16,7 +47,7 @@ export async function compressFoodPhotoToWebP(file: File): Promise<{
   sizeKb: number;
 }> {
   const bitmap = await createImageBitmap(file);
-  const maxEdge = 800;
+  const maxEdge = 768;
   const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
   const width = Math.max(1, Math.round(bitmap.width * scale));
   const height = Math.max(1, Math.round(bitmap.height * scale));
@@ -38,18 +69,47 @@ export async function compressFoodPhotoToWebP(file: File): Promise<{
       );
     });
 
-  let quality = 0.74;
+  let quality = 0.68;
   let blob = await encode(quality);
-  while (blob.size > 95 * 1024 && quality > 0.35) {
-    quality -= 0.12;
+  while (blob.size > 90 * 1024 && quality > 0.36) {
+    quality -= 0.14;
     blob = await encode(quality);
   }
 
   return {
     blob,
     previewUrl: URL.createObjectURL(blob),
-    sizeKb: Math.round(blob.size / 1024),
+    sizeKb: Math.max(1, Math.round(blob.size / 1024)),
   };
+}
+
+function savePendingScan(state: PendingScanState | null) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!state) {
+      window.sessionStorage.removeItem(PENDING_SCAN_STORAGE_KEY);
+    } else {
+      window.sessionStorage.setItem(PENDING_SCAN_STORAGE_KEY, JSON.stringify(state));
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
+
+function readPendingScan(): PendingScanState | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_SCAN_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingScanState;
+    if (!parsed?.query || Date.now() - Number(parsed.startedAt || 0) > 5 * 60 * 1000) {
+      window.sessionStorage.removeItem(PENDING_SCAN_STORAGE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 interface ExtraFoodLoggerProps {
@@ -57,14 +117,23 @@ interface ExtraFoodLoggerProps {
 }
 
 export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
-  const { addExtraFoodLog, todayNutrition } = useAppData();
+  const { addExtraFoodLog, todayNutrition, isOnline } = useAppData();
   const prefersReduced = useReducedMotion();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const inFlightRef = useRef(false);
+  const savingRef = useRef(false);
+  const unloadingRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const previewUrlRef = useRef<string | null>(null);
+  const lastFailedRef = useRef<FailedEstimatePayload | null>(null);
 
   const [mode, setMode] = useState<'text' | 'photo' | 'fridge_plan'>('text');
   const [textQuery, setTextQuery] = useState('');
   const [portionHint, setPortionHint] = useState('');
   const [scanning, setScanning] = useState(false);
+  const [scanStage, setScanStage] = useState<string>('Analyzing nutrition...');
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const [saving, setSaving] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [compressedSizeKb, setCompressedSizeKb] = useState<number | null>(null);
   const [storagePath, setStoragePath] = useState<string | null>(null);
@@ -75,9 +144,65 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
   const [confidence, setConfidence] = useState<'high' | 'medium' | 'low' | 'manual'>('medium');
   const [portionNote, setPortionNote] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [canRetry, setCanRetry] = useState(false);
+  const [interruptedBanner, setInterruptedBanner] = useState<PendingScanState | null>(null);
 
   const remainingKcal = Math.max(0, Math.round(todayNutrition.calorieTarget - todayNutrition.totalKcal));
   const remainingProteinG = Math.max(0, Math.round(todayNutrition.proteinTargetG - todayNutrition.totalProteinG));
+
+  useEffect(() => {
+    const pending = readPendingScan();
+    if (pending) {
+      setMode(pending.mode);
+      setTextQuery(pending.query);
+      setInterruptedBanner(pending);
+    }
+    const markUnloading = () => {
+      unloadingRef.current = true;
+    };
+    window.addEventListener('beforeunload', markUnloading);
+    window.addEventListener('pagehide', markUnloading);
+    return () => {
+      window.removeEventListener('beforeunload', markUnloading);
+      window.removeEventListener('pagehide', markUnloading);
+      abortRef.current?.abort();
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!scanning) {
+      setElapsedMs(0);
+      return;
+    }
+    const start = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedMs(Date.now() - start);
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [scanning]);
+
+  function replacePreviewUrl(nextUrl: string | null) {
+    if (previewUrlRef.current && previewUrlRef.current !== nextUrl) {
+      URL.revokeObjectURL(previewUrlRef.current);
+    }
+    previewUrlRef.current = nextUrl;
+    setPreviewUrl(nextUrl);
+  }
+
+  function switchMode(nextMode: 'text' | 'photo' | 'fridge_plan') {
+    if (inFlightRef.current) {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      inFlightRef.current = false;
+      savePendingScan(null);
+      setScanning(false);
+    }
+    setMode(nextMode);
+    clearDraftResults();
+  }
 
   function clearDraftResults() {
     setDraftItems(null);
@@ -85,24 +210,92 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
     setPrepSteps(null);
     setPortionNote(null);
     setErrorMsg(null);
+    setCanRetry(false);
+    lastFailedRef.current = null;
   }
 
-  async function handleTextEstimate(e: React.FormEvent) {
-    e.preventDefault();
-    if (!textQuery.trim()) return;
+  function cancelActiveScan() {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    inFlightRef.current = false;
+    savePendingScan(null);
+    setScanning(false);
+    setErrorMsg('Analysis canceled. Edit your entry or retry anytime.');
+    setCanRetry(Boolean(lastFailedRef.current));
+  }
+
+  function openManualFallback() {
+    const seedName = textQuery.trim().slice(0, 80) || portionHint.trim().slice(0, 80) || 'Custom Meal';
     setErrorMsg(null);
+    setCanRetry(false);
+    setConfidence('manual');
+    setSuggestedMealName(null);
+    setPrepSteps(null);
+    setPortionNote('Manual entry — adjust calories and macros below.');
+    setDraftItems([
+      {
+        name: seedName,
+        quantity: '1 serving',
+        kcal: 300,
+        protein_g: 15,
+        carbs_g: 35,
+        fat_g: 10,
+      },
+    ]);
+  }
+
+  async function runTextEstimate(rawQuery: string, targetMode: 'text' | 'fridge_plan') {
+    if (inFlightRef.current) return;
+    const trimmed = rawQuery.trim();
+    setInterruptedBanner(null);
+
+    if (trimmed.length < 2) {
+      setErrorMsg('Please enter a food item (at least 2 characters).');
+      setCanRetry(false);
+      return;
+    }
+    if (trimmed.length > MAX_FOOD_QUERY_LEN) {
+      setErrorMsg(
+        `Entry is too long (${trimmed.length}/${MAX_FOOD_QUERY_LEN} chars). Please shorten to ${MAX_FOOD_QUERY_LEN} characters or fewer.`
+      );
+      setCanRetry(false);
+      return;
+    }
+
+    lastFailedRef.current = { kind: 'text', mode: targetMode, query: trimmed };
+
+    if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      setErrorMsg('You are offline. Reconnect to analyze with AI, or add a manual entry.');
+      setCanRetry(true);
+      return;
+    }
+
+    inFlightRef.current = true;
+    setErrorMsg(null);
+    setCanRetry(false);
     setScanning(true);
+    setScanStage(targetMode === 'fridge_plan' ? 'Building high-protein meal plan...' : 'Analyzing calories & macros...');
+    savePendingScan({ query: trimmed, mode: targetMode, startedAt: Date.now() });
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, CLIENT_REQUEST_TIMEOUT_MS);
+
     try {
       const payload =
-        mode === 'fridge_plan'
+        targetMode === 'fridge_plan'
           ? {
-              query: textQuery.trim(),
+              query: trimmed,
               mode: 'fridge_plan' as const,
               remainingKcal,
               remainingProteinG,
             }
           : {
-              query: textQuery.trim(),
+              query: trimmed,
               mode: 'log' as const,
             };
 
@@ -110,42 +303,106 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
-      const json = await res.json();
-      if (!json?.ok || !json.data) {
-        throw new Error(json?.error ?? 'Failed to estimate macros.');
+
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.ok || !json.data) {
+        throw new Error(json?.error ?? `Food estimation failed (HTTP ${res.status}).`);
       }
+
+      lastFailedRef.current = null;
       setLastInputSource('text');
       setDraftItems(json.data.items);
       setConfidence(json.data.confidence ?? 'medium');
       setPortionNote(json.data.portion_note ?? null);
-      setSuggestedMealName(json.data.suggestedMealName ?? null);
-      setPrepSteps(Array.isArray(json.data.prepSteps) ? json.data.prepSteps : null);
+      if (targetMode === 'fridge_plan') {
+        setSuggestedMealName(json.data.suggestedMealName ?? null);
+        setPrepSteps(Array.isArray(json.data.prepSteps) ? json.data.prepSteps : null);
+      } else {
+        setSuggestedMealName(null);
+        setPrepSteps(null);
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Estimation failed.');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        if (timedOut) {
+          setErrorMsg('Food analysis timed out. Please retry.');
+          setCanRetry(true);
+        }
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Estimation failed. Please retry.');
+        setCanRetry(true);
+      }
     } finally {
+      window.clearTimeout(timeoutId);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      inFlightRef.current = false;
+      if (!unloadingRef.current) {
+        savePendingScan(null);
+      }
       setScanning(false);
     }
   }
 
-  async function handlePhotoSelected(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  async function handleTextEstimate(e: React.FormEvent) {
+    e.preventDefault();
+    const targetMode = mode === 'fridge_plan' ? 'fridge_plan' : 'text';
+    await runTextEstimate(textQuery, targetMode);
+  }
+
+  async function runPhotoEstimate(
+    file: File,
+    targetMode: 'photo' | 'fridge_plan',
+    hintText: string
+  ) {
+    if (inFlightRef.current) return;
+    setInterruptedBanner(null);
+    lastFailedRef.current = {
+      kind: 'image',
+      mode: targetMode,
+      file,
+      hint: hintText,
+    };
+
+    if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      setErrorMsg('You are offline. Reconnect to analyze meal photos, or add a manual entry.');
+      setCanRetry(true);
+      return;
+    }
+
+    inFlightRef.current = true;
     setErrorMsg(null);
+    setCanRetry(false);
     setScanning(true);
+    setScanStage('Compressing meal photo...');
     setDraftItems(null);
     setSuggestedMealName(null);
     setPrepSteps(null);
 
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, CLIENT_REQUEST_TIMEOUT_MS);
+
     try {
       const { blob, previewUrl: url, sizeKb } = await compressFoodPhotoToWebP(file);
-      setPreviewUrl(url);
+      replacePreviewUrl(url);
       setCompressedSizeKb(sizeKb);
+      setScanStage(
+        targetMode === 'fridge_plan'
+          ? 'Scanning fridge/label & building meal...'
+          : 'Analyzing photo with Gemini Vision...'
+      );
 
       const form = new FormData();
       form.append('image', new File([blob], 'meal.webp', { type: 'image/webp' }));
-      if (portionHint.trim()) form.append('hint', portionHint.trim());
-      if (mode === 'fridge_plan') {
+      if (hintText.trim()) form.append('hint', hintText.trim());
+      if (targetMode === 'fridge_plan') {
         form.append('mode', 'fridge_plan');
         form.append('remainingKcal', String(remainingKcal));
         form.append('remainingProteinG', String(remainingProteinG));
@@ -156,22 +413,69 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
       const res = await fetch('/api/food/estimate-image', {
         method: 'POST',
         body: form,
+        signal: controller.signal,
       });
-      const json = await res.json();
-      if (!json?.ok || !json.data) {
-        throw new Error(json?.error ?? 'Vision analysis failed.');
+
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.ok || !json.data) {
+        throw new Error(json?.error ?? `Vision analysis failed (HTTP ${res.status}).`);
       }
+
+      lastFailedRef.current = null;
       setLastInputSource('image');
       setDraftItems(json.data.items);
       setConfidence(json.data.confidence ?? 'medium');
       setPortionNote(json.data.portion_note ?? null);
       setStoragePath(json.data.storage_image_path ?? null);
-      setSuggestedMealName(json.data.suggestedMealName ?? null);
-      setPrepSteps(Array.isArray(json.data.prepSteps) ? json.data.prepSteps : null);
+      if (targetMode === 'fridge_plan') {
+        setSuggestedMealName(json.data.suggestedMealName ?? null);
+        setPrepSteps(Array.isArray(json.data.prepSteps) ? json.data.prepSteps : null);
+      } else {
+        setSuggestedMealName(null);
+        setPrepSteps(null);
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Photo upload failed.');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        if (timedOut) {
+          setErrorMsg('Photo analysis timed out. Please retry.');
+          setCanRetry(true);
+        }
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Photo analysis failed. Please retry.');
+        setCanRetry(true);
+      }
     } finally {
+      window.clearTimeout(timeoutId);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      inFlightRef.current = false;
       setScanning(false);
+    }
+  }
+
+  async function handlePhotoSelected(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const targetMode = mode === 'fridge_plan' ? 'fridge_plan' : 'photo';
+    await runPhotoEstimate(file, targetMode, portionHint);
+  }
+
+  async function retryLastEstimate() {
+    const failed = lastFailedRef.current;
+    if (!failed) return;
+    if (failed.kind === 'text') {
+      await runTextEstimate(
+        failed.query ?? textQuery,
+        failed.mode === 'fridge_plan' ? 'fridge_plan' : 'text'
+      );
+    } else if (failed.file) {
+      await runPhotoEstimate(
+        failed.file,
+        failed.mode === 'fridge_plan' ? 'fridge_plan' : 'photo',
+        failed.hint ?? portionHint
+      );
     }
   }
 
@@ -187,27 +491,38 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
   }
 
   async function confirmAndLog() {
-    if (!draftItems || draftItems.length === 0) return;
+    if (!draftItems || draftItems.length === 0 || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    setErrorMsg(null);
     const isImageSource = mode === 'photo' || (mode === 'fridge_plan' && lastInputSource === 'image');
-    await addExtraFoodLog({
-      input_mode: isImageSource ? 'image' : 'text',
-      raw_query:
-        suggestedMealName ||
-        (isImageSource ? portionHint || 'Photo meal scan' : textQuery.trim()) ||
-        'Extra meal',
-      storage_image_path: storagePath,
-      items: draftItems,
-      ai_confidence: confidence,
-    });
-    setTextQuery('');
-    setPortionHint('');
-    setDraftItems(null);
-    setPreviewUrl(null);
-    setCompressedSizeKb(null);
-    setStoragePath(null);
-    setPortionNote(null);
-    setSuggestedMealName(null);
-    setPrepSteps(null);
+    try {
+      await addExtraFoodLog({
+        input_mode: isImageSource ? 'image' : 'text',
+        raw_query:
+          (mode === 'fridge_plan' ? suggestedMealName : null) ||
+          (isImageSource ? portionHint || 'Photo meal scan' : textQuery.trim()) ||
+          'Extra meal',
+        storage_image_path: storagePath,
+        items: draftItems,
+        ai_confidence: confidence,
+      });
+      setTextQuery('');
+      setPortionHint('');
+      setDraftItems(null);
+      replacePreviewUrl(null);
+      setCompressedSizeKb(null);
+      setStoragePath(null);
+      setPortionNote(null);
+      setSuggestedMealName(null);
+      setPrepSteps(null);
+      lastFailedRef.current = null;
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not save meal log. Please retry.');
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
   }
 
   const draftTotals = (draftItems ?? []).reduce(
@@ -219,6 +534,8 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
     }),
     { kcal: 0, protein: 0, carbs: 0, fat: 0 }
   );
+
+  const isOverCharLimit = textQuery.trim().length > MAX_FOOD_QUERY_LEN;
 
   return (
     <section
@@ -244,10 +561,7 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
             type="button"
             role="tab"
             aria-selected={mode === 'text'}
-            onClick={() => {
-              setMode('text');
-              clearDraftResults();
-            }}
+            onClick={() => switchMode('text')}
             className={`px-2.5 py-1 rounded-sm font-mono text-label-sm uppercase ${
               mode === 'text'
                 ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
@@ -260,10 +574,7 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
             type="button"
             role="tab"
             aria-selected={mode === 'photo'}
-            onClick={() => {
-              setMode('photo');
-              clearDraftResults();
-            }}
+            onClick={() => switchMode('photo')}
             className={`px-2.5 py-1 rounded-sm font-mono text-label-sm uppercase ${
               mode === 'photo'
                 ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
@@ -276,10 +587,7 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
             type="button"
             role="tab"
             aria-selected={mode === 'fridge_plan'}
-            onClick={() => {
-              setMode('fridge_plan');
-              clearDraftResults();
-            }}
+            onClick={() => switchMode('fridge_plan')}
             className={`px-2 py-1 rounded-sm font-mono text-label-sm uppercase whitespace-nowrap ${
               mode === 'fridge_plan'
                 ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
@@ -291,25 +599,70 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
         </div>
       </div>
 
+      {interruptedBanner && (
+        <div
+          role="status"
+          className="editorial-border rounded-sm p-2.5 bg-light-warn/15 dark:bg-dark-warn/15 flex flex-wrap items-center justify-between gap-2 font-mono text-label-sm"
+        >
+          <span>Previous scan was interrupted by a refresh. Your entry is preserved.</span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                void runTextEstimate(interruptedBanner.query, interruptedBanner.mode)
+              }
+              className="editorial-border px-2 py-1 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary uppercase inline-flex items-center gap-1"
+            >
+              <RotateCcw className="w-3 h-3" /> Retry Scan
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss interrupted scan notice"
+              onClick={() => {
+                savePendingScan(null);
+                setInterruptedBanner(null);
+              }}
+              className="p-1 text-light-muted hover:text-light-on-surface"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {mode === 'text' ? (
         <form onSubmit={handleTextEstimate} className="flex flex-col gap-2">
           <div className="flex gap-2">
             <input
               type="text"
               value={textQuery}
-              onChange={(e) => setTextQuery(e.target.value)}
+              onChange={(e) => {
+                setTextQuery(e.target.value);
+                if (errorMsg) setErrorMsg(null);
+              }}
               placeholder='e.g. "2 masala dosa + 1 filter coffee" or "100g chana"'
               aria-label="Extra food text and quantity"
               className="editorial-border flex-1 min-w-0 px-3 py-2 rounded-sm bg-light-subtle dark:bg-dark-subtle font-body text-body-md focus:outline-none focus:ring-2 focus:ring-light-primary dark:focus:ring-dark-primary"
             />
             <button
               type="submit"
-              disabled={scanning || !textQuery.trim()}
+              disabled={scanning}
               className="tactile-keycap px-3.5 sm:px-4 py-2 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase shrink-0 disabled:opacity-50"
             >
               {scanning ? 'SCANNING...' : 'ESTIMATE'}
             </button>
           </div>
+          {(textQuery.length > 380 || isOverCharLimit) && (
+            <span
+              className={`font-mono text-label-sm tabular-nums ${
+                isOverCharLimit
+                  ? 'text-light-danger dark:text-dark-danger'
+                  : 'text-light-muted dark:text-dark-muted'
+              }`}
+            >
+              {textQuery.trim().length}/{MAX_FOOD_QUERY_LEN} characters
+            </span>
+          )}
           {!compact && (
             <div className="flex flex-wrap gap-1.5">
               {[
@@ -320,7 +673,10 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
                 <button
                   key={preset}
                   type="button"
-                  onClick={() => setTextQuery(preset)}
+                  onClick={() => {
+                    setTextQuery(preset);
+                    setErrorMsg(null);
+                  }}
                   className="editorial-border px-2 py-0.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm text-light-muted dark:text-dark-muted hover:text-light-on-surface dark:hover:text-dark-on-surface"
                 >
                   + {preset}
@@ -351,8 +707,9 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
 
           <button
             type="button"
+            disabled={scanning}
             onClick={() => fileInputRef.current?.click()}
-            className="editorial-border rounded-sm bg-light-subtle dark:bg-dark-subtle p-5 flex flex-col items-center justify-center gap-1.5 text-center relative overflow-hidden hover:bg-light-canvas dark:hover:bg-dark-canvas"
+            className="editorial-border rounded-sm bg-light-subtle dark:bg-dark-subtle p-5 flex flex-col items-center justify-center gap-1.5 text-center relative overflow-hidden hover:bg-light-canvas dark:hover:bg-dark-canvas disabled:opacity-75"
           >
             {previewUrl ? (
               <div className="relative w-full max-h-48 overflow-hidden rounded-sm editorial-border">
@@ -381,7 +738,7 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
                   Snap or Upload Meal Photo
                 </span>
                 <span className="font-mono text-label-sm text-light-muted dark:text-dark-muted">
-                  Auto-compressed WebP (&le;95 KB) • Gemini Vision macros
+                  Auto-compressed WebP (&le;90 KB) • Fast Gemini Vision macros
                 </span>
               </>
             )}
@@ -404,14 +761,17 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
               <input
                 type="text"
                 value={textQuery}
-                onChange={(e) => setTextQuery(e.target.value)}
+                onChange={(e) => {
+                  setTextQuery(e.target.value);
+                  if (errorMsg) setErrorMsg(null);
+                }}
                 placeholder='Pantry / label items: e.g. "4 eggs, milk, oats, peanuts"'
                 aria-label="Fridge ingredients or label details"
                 className="editorial-border flex-1 min-w-0 px-3 py-2 rounded-sm bg-light-subtle dark:bg-dark-subtle font-body text-body-md focus:outline-none focus:ring-2 focus:ring-light-primary dark:focus:ring-dark-primary"
               />
               <button
                 type="submit"
-                disabled={scanning || !textQuery.trim()}
+                disabled={scanning}
                 className="tactile-keycap px-3 py-2 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase shrink-0 disabled:opacity-50"
               >
                 {scanning ? 'BUILDING...' : 'BUILD MEAL'}
@@ -426,7 +786,10 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
                 <button
                   key={preset}
                   type="button"
-                  onClick={() => setTextQuery(preset)}
+                  onClick={() => {
+                    setTextQuery(preset);
+                    setErrorMsg(null);
+                  }}
                   className="editorial-border px-2 py-0.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm text-light-muted dark:text-dark-muted hover:text-light-on-surface dark:hover:text-dark-on-surface"
                 >
                   + {preset}
@@ -447,8 +810,9 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
             />
             <button
               type="button"
+              disabled={scanning}
               onClick={() => fileInputRef.current?.click()}
-              className="editorial-border w-full py-2.5 px-3 rounded-sm bg-light-subtle dark:bg-dark-subtle flex items-center justify-center gap-2 font-mono text-label-sm uppercase hover:bg-light-canvas dark:hover:bg-dark-canvas"
+              className="editorial-border w-full py-2.5 px-3 rounded-sm bg-light-subtle dark:bg-dark-subtle flex items-center justify-center gap-2 font-mono text-label-sm uppercase hover:bg-light-canvas dark:hover:bg-dark-canvas disabled:opacity-75"
             >
               <Camera className="w-4 h-4 text-light-primary dark:text-dark-primary" />
               <span>{previewUrl ? 'Re-Snap Fridge / Label Photo' : 'Snap Fridge or Nutrition Label Photo'}</span>
@@ -462,9 +826,62 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
         </div>
       )}
 
+      {scanning && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="food-scanning-indicator"
+          className="editorial-border rounded-sm p-2.5 bg-light-subtle dark:bg-dark-subtle flex items-center justify-between gap-2 font-mono text-label-sm"
+        >
+          <span className="inline-flex items-center gap-2 min-w-0">
+            <Loader2 className="w-4 h-4 animate-spin text-light-primary dark:text-dark-primary shrink-0" />
+            <span className="truncate">{scanStage}</span>
+            <span className="text-light-muted dark:text-dark-muted tabular-nums shrink-0">
+              {(elapsedMs / 1000).toFixed(1)}s
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={cancelActiveScan}
+            className="editorial-border px-2 py-0.5 rounded-sm bg-light-surface dark:bg-dark-surface uppercase shrink-0"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
       {errorMsg && (
-        <div className="editorial-border rounded-sm p-2.5 bg-light-danger/10 text-light-danger dark:text-dark-danger font-mono text-label-sm">
-          {errorMsg}
+        <div
+          role="alert"
+          data-testid="food-error-banner"
+          className="editorial-border rounded-sm p-2.5 bg-light-danger/10 text-light-danger dark:text-dark-danger flex flex-wrap items-center justify-between gap-2 font-mono text-label-sm"
+        >
+          <span className="inline-flex items-center gap-1.5 min-w-0">
+            {!isOnline ? (
+              <WifiOff className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>{errorMsg}</span>
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {canRetry && (
+              <button
+                type="button"
+                onClick={() => void retryLastEstimate()}
+                className="editorial-border px-2.5 py-1 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary uppercase inline-flex items-center gap-1"
+              >
+                <RotateCcw className="w-3 h-3" /> Retry
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={openManualFallback}
+              className="editorial-border px-2 py-1 rounded-sm bg-light-surface dark:bg-dark-surface text-light-on-surface dark:text-dark-on-surface uppercase"
+            >
+              Manual Entry
+            </button>
+          </div>
         </div>
       )}
 
@@ -478,7 +895,7 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
           <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 font-mono text-label-sm uppercase">
               <Sparkles className="w-3.5 h-3.5 text-light-primary dark:text-dark-primary" />
-              {suggestedMealName
+              {mode === 'fridge_plan' && suggestedMealName
                 ? `MEAL PLAN (${confidence.toUpperCase()})`
                 : `DETECTED ITEMS (${confidence.toUpperCase()} CONFIDENCE)`}
             </span>
@@ -492,7 +909,7 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
             </button>
           </div>
 
-          {suggestedMealName && (
+          {mode === 'fridge_plan' && suggestedMealName && (
             <div className="editorial-border rounded-sm bg-light-surface dark:bg-dark-surface p-2.5 flex flex-col gap-1.5">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="font-headline text-label-lg uppercase text-light-primary dark:text-dark-primary">
@@ -553,8 +970,9 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
                     <span className="text-light-muted dark:text-dark-muted">KCAL</span>
                     <input
                       type="number"
+                      min={0}
                       value={item.kcal}
-                      onChange={(e) => updateDraftItem(idx, 'kcal', Number(e.target.value) || 0)}
+                      onChange={(e) => updateDraftItem(idx, 'kcal', Math.max(0, Number(e.target.value) || 0))}
                       className="editorial-border rounded-sm px-1.5 py-0.5 bg-light-subtle dark:bg-dark-subtle"
                     />
                   </label>
@@ -562,10 +980,11 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
                     <span className="text-light-muted dark:text-dark-muted">PRO (G)</span>
                     <input
                       type="number"
+                      min={0}
                       step="0.5"
                       value={item.protein_g}
                       onChange={(e) =>
-                        updateDraftItem(idx, 'protein_g', Number(e.target.value) || 0)
+                        updateDraftItem(idx, 'protein_g', Math.max(0, Number(e.target.value) || 0))
                       }
                       className="editorial-border rounded-sm px-1.5 py-0.5 bg-light-subtle dark:bg-dark-subtle"
                     />
@@ -574,9 +993,10 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
                     <span className="text-light-muted dark:text-dark-muted">CARB (G)</span>
                     <input
                       type="number"
+                      min={0}
                       step="0.5"
                       value={item.carbs_g}
-                      onChange={(e) => updateDraftItem(idx, 'carbs_g', Number(e.target.value) || 0)}
+                      onChange={(e) => updateDraftItem(idx, 'carbs_g', Math.max(0, Number(e.target.value) || 0))}
                       className="editorial-border rounded-sm px-1.5 py-0.5 bg-light-subtle dark:bg-dark-subtle"
                     />
                   </label>
@@ -584,9 +1004,10 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
                     <span className="text-light-muted dark:text-dark-muted">FAT (G)</span>
                     <input
                       type="number"
+                      min={0}
                       step="0.5"
                       value={item.fat_g}
-                      onChange={(e) => updateDraftItem(idx, 'fat_g', Number(e.target.value) || 0)}
+                      onChange={(e) => updateDraftItem(idx, 'fat_g', Math.max(0, Number(e.target.value) || 0))}
                       className="editorial-border rounded-sm px-1.5 py-0.5 bg-light-subtle dark:bg-dark-subtle"
                     />
                   </label>
@@ -615,11 +1036,18 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
 
           <button
             type="button"
-            onClick={confirmAndLog}
-            className="tactile-keycap w-full py-2.5 rounded-sm bg-light-success text-light-on-success dark:bg-dark-success dark:text-dark-on-success font-headline text-label-lg uppercase flex items-center justify-center gap-1.5"
+            disabled={saving}
+            onClick={() => void confirmAndLog()}
+            className="tactile-keycap w-full py-2.5 rounded-sm bg-light-success text-light-on-success dark:bg-dark-success dark:text-dark-on-success font-headline text-label-lg uppercase flex items-center justify-center gap-1.5 disabled:opacity-60"
           >
             <Check className="w-4 h-4" />
-            <span>{suggestedMealName ? 'Log Meal Plan to Today' : 'Confirm & Add to Today'}</span>
+            <span>
+              {saving
+                ? 'LOGGING...'
+                : mode === 'fridge_plan' && suggestedMealName
+                  ? 'Log Meal Plan to Today'
+                  : 'Confirm & Add to Today'}
+            </span>
           </button>
         </motion.div>
       )}

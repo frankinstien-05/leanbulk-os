@@ -89,8 +89,8 @@ export function getTodayIsoDate(): string {
   }).format(new Date());
 }
 
-export function createDefaultSnapshot(userId = 'local-athlete-a'): AppSnapshot {
-  const today = getTodayIsoDate();
+export function createDefaultSnapshot(userId = 'local-athlete-a', dateOverride?: string): AppSnapshot {
+  const today = dateOverride ?? getTodayIsoDate();
 
   const habits: Habit[] = [
     { id: 'h-workout', user_id: userId, slug: 'workout', title: 'Workout / Rest Done', xp_value: 25, habit_type: 'workout_auto', target_numeric: 1, sort_order: 1, is_active: true },

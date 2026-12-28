@@ -11,21 +11,29 @@ const WorkoutActionSchema = z.discriminatedUnion('action', [
     exerciseId: z.string().uuid(),
     sessionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     setNumber: z.number().int().min(1).max(20),
-    weightKg: z.number().min(0).max(500),
-    repsCompleted: z.number().min(0).max(500),
-    rpe: z.number().min(1).max(10).optional(),
+    weightKg: z.number().finite().min(0).max(500),
+    repsCompleted: z.number().finite().min(0).max(500),
+    rpe: z.number().finite().min(1).max(10).optional(),
+    clientMutationId: z.string().uuid().optional(),
+  }),
+  z.object({
+    action: z.literal('unlog_set'),
+    exerciseId: z.string().uuid(),
+    sessionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    setNumber: z.number().int().min(1).max(20),
     clientMutationId: z.string().uuid().optional(),
   }),
   z.object({
     action: z.literal('update_exercise'),
     exerciseId: z.string().uuid(),
     patch: z.object({
-      custom_increment_kg: z.number().min(0.25).max(50).nullable().optional(),
-      current_working_weight_kg: z.number().min(0).max(500).optional(),
+      custom_increment_kg: z.number().finite().min(0.25).max(50).nullable().optional(),
+      current_working_weight_kg: z.number().finite().min(0).max(500).optional(),
       rep_min: z.number().int().min(1).max(100).optional(),
       rep_max: z.number().int().min(1).max(100).optional(),
       target_sets: z.number().int().min(1).max(15).optional(),
     }),
+    clientMutationId: z.string().uuid().optional(),
   }),
   z.object({
     action: z.literal('swap_exercise'),
@@ -38,7 +46,7 @@ const WorkoutActionSchema = z.discriminatedUnion('action', [
   }),
   z.object({
     action: z.literal('apply_deload'),
-    pct: z.number().min(5).max(30).default(10),
+    pct: z.number().finite().min(5).max(30).default(10),
     workoutDayId: z.string().uuid().optional(),
     clientMutationId: z.string().uuid().optional(),
   }),
@@ -47,8 +55,25 @@ const WorkoutActionSchema = z.discriminatedUnion('action', [
     sessionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     sessionName: z.string().min(1).max(120),
     overloadCount: z.number().int().min(0).max(30),
+    clientMutationId: z.string().uuid().optional(),
   }),
 ]);
+
+async function getLatestSessionForDate(
+  supabase: NonNullable<Awaited<ReturnType<typeof getAuthenticatedUser>>>['supabase'],
+  userId: string,
+  sessionDate: string
+) {
+  const { data } = await supabase
+    .from('workout_sessions')
+    .select('id, workout_day_id, notes, overload_achieved, completed_at')
+    .eq('user_id', userId)
+    .eq('session_date', sessionDate)
+    .order('completed_at', { ascending: false })
+    .limit(1);
+
+  return data?.[0] ?? null;
+}
 
 export async function POST(req: Request) {
   try {
@@ -69,11 +94,12 @@ export async function POST(req: Request) {
     const payload = parsed.data;
 
     if (payload.action === 'update_exercise') {
-      await supabase
+      const { error } = await supabase
         .from('workout_exercises')
         .update(payload.patch)
         .eq('id', payload.exerciseId)
         .eq('user_id', user.id);
+      if (error) throw error;
       return NextResponse.json({ ok: true });
     }
 
@@ -164,16 +190,55 @@ export async function POST(req: Request) {
     }
 
     if (payload.action === 'finish_session') {
-      await supabase.from('workout_sessions').insert({
-        user_id: user.id,
-        session_date: payload.sessionDate,
-        overload_achieved: payload.overloadCount > 0,
-        notes: payload.sessionName,
+      const existingSession = await getLatestSessionForDate(supabase, user.id, payload.sessionDate);
+      const finishedAt = new Date().toISOString();
+      if (existingSession) {
+        const { error } = await supabase
+          .from('workout_sessions')
+          .update({
+            overload_achieved: payload.overloadCount > 0,
+            notes: payload.sessionName,
+            completed_at: finishedAt,
+          })
+          .eq('id', existingSession.id)
+          .eq('user_id', user.id);
+        if (error) throw error;
+      } else {
+        const { error } = await supabase.from('workout_sessions').insert({
+          user_id: user.id,
+          session_date: payload.sessionDate,
+          overload_achieved: payload.overloadCount > 0,
+          notes: payload.sessionName,
+          completed_at: finishedAt,
+        });
+        if (error) throw error;
+      }
+      return NextResponse.json({
+        ok: true,
+        data: {
+          sessionDate: payload.sessionDate,
+          sessionName: payload.sessionName,
+          finishedAt,
+        },
       });
+    }
+
+    if (payload.action === 'unlog_set') {
+      const existingSession = await getLatestSessionForDate(supabase, user.id, payload.sessionDate);
+      if (existingSession) {
+        const { error } = await supabase
+          .from('workout_sets')
+          .delete()
+          .eq('user_id', user.id)
+          .eq('session_id', existingSession.id)
+          .eq('exercise_id', payload.exerciseId)
+          .eq('set_number', payload.setNumber);
+        if (error) throw error;
+      }
       return NextResponse.json({ ok: true });
     }
 
-    // log_set
+    // log_set (idempotent by client_mutation_id and upserted per session/exercise/set_number)
     const [{ data: exercise }, { data: prefs }] = await Promise.all([
       supabase
         .from('workout_exercises')
@@ -192,42 +257,129 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: false, error: 'Exercise not found' }, { status: 404 });
     }
 
-    let { data: session } = await supabase
-      .from('workout_sessions')
-      .select('id')
-      .eq('user_id', user.id)
-      .eq('session_date', payload.sessionDate)
-      .maybeSingle();
+    const incrementKg = resolveOverloadIncrementKg(
+      exercise.custom_increment_kg,
+      prefs?.default_weight_increment_kg ?? 2.5
+    );
 
+    // 1. Idempotency guard: if this exact clientMutationId already succeeded, return the stored set without duplicating
+    if (payload.clientMutationId) {
+      const { data: existingMutation } = await supabase
+        .from('workout_sets')
+        .select('id, session_id, exercise_id, set_number, weight_kg, reps_completed, rpe, is_pr')
+        .eq('user_id', user.id)
+        .eq('client_mutation_id', payload.clientMutationId)
+        .limit(1)
+        .maybeSingle();
+
+      if (existingMutation) {
+        const { data: sessionSets } = await supabase
+          .from('workout_sets')
+          .select('reps_completed, weight_kg')
+          .eq('session_id', existingMutation.session_id)
+          .eq('exercise_id', exercise.id)
+          .eq('user_id', user.id);
+
+        const progression = evaluateDoubleProgression({
+          sets: sessionSets ?? [],
+          targetSets: exercise.target_sets,
+          repMax: exercise.rep_max,
+          currentWorkingWeightKg: exercise.current_working_weight_kg,
+          incrementKg,
+        });
+
+        return NextResponse.json({
+          ok: true,
+          data: {
+            ...progression,
+            latestSet: existingMutation,
+            rpe: existingMutation.rpe ?? payload.rpe ?? null,
+            deduplicated: true,
+          },
+        });
+      }
+    }
+
+    // 2. Get or create single session row for (user_id, session_date)
+    let session = await getLatestSessionForDate(supabase, user.id, payload.sessionDate);
     if (!session) {
-      const inserted = await supabase
+      const { data: insertedSession, error: sessError } = await supabase
         .from('workout_sessions')
         .insert({
           user_id: user.id,
           session_date: payload.sessionDate,
           workout_day_id: exercise.workout_day_id,
+          overload_achieved: false,
+          notes: null,
         })
-        .select('id')
+        .select('id, workout_day_id, notes, overload_achieved, completed_at')
         .single();
-      session = inserted.data;
+      if (sessError) throw sessError;
+      session = insertedSession;
     }
 
     if (session) {
-      const { data: insertedSet } = await supabase
+      const safeWeightKg = roundTo(Math.max(0, Math.min(500, payload.weightKg)), 2);
+      const safeReps = roundTo(Math.max(0, Math.min(500, payload.repsCompleted)), 2);
+      const isPr = safeWeightKg > Number(exercise.current_working_weight_kg ?? 0);
+
+      // 3. Upsert by (user_id, session_id, exercise_id, set_number) so re-checking or editing a set never duplicates rows
+      const { data: existingSetRows } = await supabase
         .from('workout_sets')
-        .insert({
-          user_id: user.id,
-          session_id: session.id,
-          exercise_id: exercise.id,
-          set_number: payload.setNumber,
-          weight_kg: payload.weightKg,
-          reps_completed: payload.repsCompleted,
-          rpe: payload.rpe ?? null,
-          is_pr: payload.weightKg > exercise.current_working_weight_kg,
-          client_mutation_id: payload.clientMutationId ?? null,
-        })
-        .select('id, exercise_id, set_number, weight_kg, reps_completed, rpe, is_pr')
-        .single();
+        .select('id')
+        .eq('user_id', user.id)
+        .eq('session_id', session.id)
+        .eq('exercise_id', exercise.id)
+        .eq('set_number', payload.setNumber)
+        .order('created_at', { ascending: false })
+        .limit(1);
+
+      const existingSetId = existingSetRows?.[0]?.id;
+      let savedSet: {
+        id: string;
+        exercise_id: string;
+        set_number: number;
+        weight_kg: number;
+        reps_completed: number;
+        rpe: number | null;
+        is_pr: boolean;
+      } | null = null;
+
+      if (existingSetId) {
+        const { data: updatedSet, error: updErr } = await supabase
+          .from('workout_sets')
+          .update({
+            weight_kg: safeWeightKg,
+            reps_completed: safeReps,
+            rpe: payload.rpe ?? null,
+            is_pr: isPr,
+            client_mutation_id: payload.clientMutationId ?? null,
+          })
+          .eq('id', existingSetId)
+          .eq('user_id', user.id)
+          .select('id, exercise_id, set_number, weight_kg, reps_completed, rpe, is_pr')
+          .single();
+        if (updErr) throw updErr;
+        savedSet = updatedSet;
+      } else {
+        const { data: insertedSet, error: insErr } = await supabase
+          .from('workout_sets')
+          .insert({
+            user_id: user.id,
+            session_id: session.id,
+            exercise_id: exercise.id,
+            set_number: payload.setNumber,
+            weight_kg: safeWeightKg,
+            reps_completed: safeReps,
+            rpe: payload.rpe ?? null,
+            is_pr: isPr,
+            client_mutation_id: payload.clientMutationId ?? null,
+          })
+          .select('id, exercise_id, set_number, weight_kg, reps_completed, rpe, is_pr')
+          .single();
+        if (insErr) throw insErr;
+        savedSet = insertedSet;
+      }
 
       const { data: sessionSets } = await supabase
         .from('workout_sets')
@@ -236,10 +388,6 @@ export async function POST(req: Request) {
         .eq('exercise_id', exercise.id)
         .eq('user_id', user.id);
 
-      const incrementKg = resolveOverloadIncrementKg(
-        exercise.custom_increment_kg,
-        prefs?.default_weight_increment_kg ?? 2.5
-      );
       const progression = evaluateDoubleProgression({
         sets: sessionSets ?? [],
         targetSets: exercise.target_sets,
@@ -252,8 +400,8 @@ export async function POST(req: Request) {
         ok: true,
         data: {
           ...progression,
-          latestSet: insertedSet ?? null,
-          rpe: insertedSet?.rpe ?? payload.rpe ?? null,
+          latestSet: savedSet ?? null,
+          rpe: savedSet?.rpe ?? payload.rpe ?? null,
         },
       });
     }
