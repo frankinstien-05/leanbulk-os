@@ -1,6 +1,7 @@
 'use client';
 
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
+import { MotionButton } from '@/components/motion/MotionButton';
 import type { AthleteTier } from '@/lib/scoring';
 
 interface LevelUpPosterModalProps {
@@ -73,13 +74,15 @@ export function LevelUpPosterModal({
               </div>
             </div>
 
-            <button
+            <MotionButton
               type="button"
+              magnetic
+              outerClassName="w-full"
               onClick={onClose}
-              className="tactile-keycap w-full py-3.5 rounded bg-light-surface text-light-on-surface dark:bg-dark-surface dark:text-dark-on-surface font-headline text-headline-md-mobile uppercase tracking-wider"
+              className="tactile-keycap w-full py-3.5 rounded bg-light-surface text-light-on-surface dark:bg-dark-surface dark:text-dark-on-surface font-headline text-headline-md-mobile uppercase tracking-wider inline-flex items-center justify-center"
             >
               LOCK IT IN
-            </button>
+            </MotionButton>
           </div>
         </motion.div>
       )}

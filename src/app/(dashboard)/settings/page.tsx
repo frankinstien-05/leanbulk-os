@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { motion, useReducedMotion } from 'framer-motion';
 import { useRouter } from 'next/navigation';
 import {
   Bell,
@@ -14,10 +15,12 @@ import {
   Shield,
   Sparkles,
   Square,
-  Users,
   Volume2,
 } from 'lucide-react';
 import { AppShell } from '@/components/swiss/AppShell';
+import { MotionButton } from '@/components/motion/MotionButton';
+import { SlidingTabButton, SlidingTabList } from '@/components/motion/SlidingTabs';
+import { SWISS_SPRING_LAYOUT } from '@/lib/motion-tokens';
 import { useAppData } from '@/lib/store/AppDataProvider';
 import { createClient } from '@/lib/supabase/client';
 import { sendTestPushNotification, subscribeWebPush } from '@/lib/push-client';
@@ -40,14 +43,13 @@ import type {
 } from '@/lib/types';
 
 export default function SettingsPage() {
+  const prefersReduced = useReducedMotion();
   const router = useRouter();
   const {
     snapshot,
     updatePreferences,
     toggleNotificationSchedule,
     seedDefaultNotificationSchedules,
-    refreshPartnerPulse,
-    sendPartnerNudge,
     undoCoachAudit,
     replayTour,
   } = useAppData();
@@ -57,9 +59,6 @@ export default function SettingsPage() {
   const [byokSaved, setByokSaved] = useState(false);
   const [coachMemoryDraft, setCoachMemoryDraft] = useState(prefs.coach_memory ?? '');
   const [memoryStatus, setMemoryStatus] = useState<string | null>(null);
-  const [nudgeDraft, setNudgeDraft] = useState("Gym time — let's lock S-Rank today!");
-  const [nudgeBusy, setNudgeBusy] = useState(false);
-  const [nudgeStatus, setNudgeStatus] = useState<string | null>(null);
   const [pushStatus, setPushStatus] = useState<string | null>(null);
   const [pushBusy, setPushBusy] = useState(false);
   const [testBusy, setTestBusy] = useState(false);
@@ -69,7 +68,6 @@ export default function SettingsPage() {
   const [backupStatus, setBackupStatus] = useState<string | null>(null);
   const [newPassword, setNewPassword] = useState('');
   const [passwordStatus, setPasswordStatus] = useState<string | null>(null);
-  const nudgeLockRef = useRef(false);
 
   useEffect(() => {
     setCoachMemoryDraft(prefs.coach_memory ?? '');
@@ -130,34 +128,6 @@ export default function SettingsPage() {
     await updatePreferences({ coach_memory: cleaned });
     setMemoryStatus('Coach memory saved.');
     setTimeout(() => setMemoryStatus(null), 3000);
-  }
-
-  async function handleTogglePartnerOptIn(enabled: boolean) {
-    await updatePreferences({ partner_nudge_enabled: enabled });
-    await refreshPartnerPulse();
-  }
-
-  async function handleSendGymNudge() {
-    if (nudgeLockRef.current) return;
-    nudgeLockRef.current = true;
-    const msg = nudgeDraft.trim().slice(0, 140) || "Gym time — let's lock S-Rank today!";
-    setNudgeBusy(true);
-    setNudgeStatus('Sending...');
-    try {
-      const ok = await sendPartnerNudge(msg);
-      if (ok) {
-        setNudgeStatus('Gym nudge sent.');
-      } else {
-        setNudgeStatus(
-          snapshot.authenticated
-            ? 'Partner must opt in and be allowlisted before nudges deliver.'
-            : 'Sign in with an allowlisted partner account to send nudges.'
-        );
-      }
-    } finally {
-      nudgeLockRef.current = false;
-      setNudgeBusy(false);
-    }
   }
 
   async function handleEnablePush() {
@@ -277,14 +247,16 @@ export default function SettingsPage() {
             Interactive guide covering what every tab shows and what every button does across Today, Workout, Fuel, Body, Ledger, and Coach.
           </p>
         </div>
-        <button
+        <MotionButton
           type="button"
+          magnetic
+          outerClassName="shrink-0"
           onClick={replayTour}
-          className="tactile-keycap shrink-0 px-4 py-2 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center gap-1.5"
+          className="tactile-keycap px-4 py-2 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center gap-1.5"
         >
           <BookOpen className="w-3.5 h-3.5" />
           Open App Tutorial
-        </button>
+        </MotionButton>
       </section>
 
       {/* 1. Units System */}
@@ -293,102 +265,112 @@ export default function SettingsPage() {
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           <div className="flex flex-col gap-1">
             <span className="font-mono text-label-sm uppercase text-light-muted">WEIGHT</span>
-            <div className="editorial-border grid grid-cols-2 rounded-sm bg-light-subtle dark:bg-dark-subtle p-0.5">
+            <SlidingTabList id="settings-weight-tabs" role="group" aria-label="Weight unit" className="editorial-border grid grid-cols-2 rounded-sm bg-light-subtle dark:bg-dark-subtle p-0.5">
               {(['kg', 'lb'] as WeightUnit[]).map((u) => (
-                <button
+                <SlidingTabButton
                   key={u}
-                  type="button"
+                  role="button"
+                  active={prefs.weight_unit === u}
+                  layoutId="settings-weight-tab"
                   onClick={() => void updatePreferences({ weight_unit: u })}
                   className={`py-1 rounded-sm font-mono text-label-sm uppercase ${
                     prefs.weight_unit === u
-                      ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+                      ? 'text-light-on-primary dark:text-dark-on-primary'
                       : 'text-light-muted'
                   }`}
                 >
                   {u}
-                </button>
+                </SlidingTabButton>
               ))}
-            </div>
+            </SlidingTabList>
           </div>
 
           <div className="flex flex-col gap-1">
             <span className="font-mono text-label-sm uppercase text-light-muted">HEIGHT</span>
-            <div className="editorial-border grid grid-cols-2 rounded-sm bg-light-subtle dark:bg-dark-subtle p-0.5">
+            <SlidingTabList id="settings-height-tabs" role="group" aria-label="Height unit" className="editorial-border grid grid-cols-2 rounded-sm bg-light-subtle dark:bg-dark-subtle p-0.5">
               {(['cm', 'ft_in'] as HeightUnit[]).map((u) => (
-                <button
+                <SlidingTabButton
                   key={u}
-                  type="button"
+                  role="button"
+                  active={prefs.height_unit === u}
+                  layoutId="settings-height-tab"
                   onClick={() => void updatePreferences({ height_unit: u })}
                   className={`py-1 rounded-sm font-mono text-label-sm uppercase ${
                     prefs.height_unit === u
-                      ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+                      ? 'text-light-on-primary dark:text-dark-on-primary'
                       : 'text-light-muted'
                   }`}
                 >
                   {u === 'ft_in' ? 'FT + IN' : 'CM'}
-                </button>
+                </SlidingTabButton>
               ))}
-            </div>
+            </SlidingTabList>
           </div>
 
           <div className="flex flex-col gap-1">
             <span className="font-mono text-label-sm uppercase text-light-muted">HYDRATION</span>
-            <div className="editorial-border grid grid-cols-2 rounded-sm bg-light-subtle dark:bg-dark-subtle p-0.5">
+            <SlidingTabList id="settings-volume-tabs" role="group" aria-label="Volume unit" className="editorial-border grid grid-cols-2 rounded-sm bg-light-subtle dark:bg-dark-subtle p-0.5">
               {(['ml', 'oz'] as VolumeUnit[]).map((u) => (
-                <button
+                <SlidingTabButton
                   key={u}
-                  type="button"
+                  role="button"
+                  active={prefs.volume_unit === u}
+                  layoutId="settings-volume-tab"
                   onClick={() => void updatePreferences({ volume_unit: u })}
                   className={`py-1 rounded-sm font-mono text-label-sm uppercase ${
                     prefs.volume_unit === u
-                      ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+                      ? 'text-light-on-primary dark:text-dark-on-primary'
                       : 'text-light-muted'
                   }`}
                 >
                   {u === 'ml' ? 'ML / L' : 'FL OZ'}
-                </button>
+                </SlidingTabButton>
               ))}
-            </div>
+            </SlidingTabList>
           </div>
 
           <div className="flex flex-col gap-1">
             <span className="font-mono text-label-sm uppercase text-light-muted">BODY TAPE</span>
-            <div className="editorial-border grid grid-cols-2 rounded-sm bg-light-subtle dark:bg-dark-subtle p-0.5">
+            <SlidingTabList id="settings-tape-tabs" role="group" aria-label="Body tape unit" className="editorial-border grid grid-cols-2 rounded-sm bg-light-subtle dark:bg-dark-subtle p-0.5">
               {(['cm', 'in'] as MeasurementUnit[]).map((u) => (
-                <button
+                <SlidingTabButton
                   key={u}
-                  type="button"
+                  role="button"
+                  active={prefs.measurement_unit === u}
+                  layoutId="settings-tape-tab"
                   onClick={() => void updatePreferences({ measurement_unit: u })}
                   className={`py-1 rounded-sm font-mono text-label-sm uppercase ${
                     prefs.measurement_unit === u
-                      ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+                      ? 'text-light-on-primary dark:text-dark-on-primary'
                       : 'text-light-muted'
                   }`}
                 >
                   {u}
-                </button>
+                </SlidingTabButton>
               ))}
-            </div>
+            </SlidingTabList>
           </div>
 
           <div className="flex flex-col gap-1">
             <span className="font-mono text-label-sm uppercase text-light-muted">CURRENCY</span>
-            <div className="editorial-border grid grid-cols-4 rounded-sm bg-light-subtle dark:bg-dark-subtle p-0.5">
+            <SlidingTabList id="settings-currency-tabs" role="group" aria-label="Currency symbol" className="editorial-border grid grid-cols-4 rounded-sm bg-light-subtle dark:bg-dark-subtle p-0.5">
               {(['₹', '$', '€', '£'] as CurrencySymbol[]).map((sym) => (
-                <button
+                <SlidingTabButton
                   key={sym}
-                  type="button"
+                  role="button"
+                  active={prefs.currency_symbol === sym}
+                  layoutId="settings-currency-tab"
                   onClick={() => void updatePreferences({ currency_symbol: sym })}
                   className={`py-1 rounded-sm font-mono text-label-sm ${
                     prefs.currency_symbol === sym
-                      ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+                      ? 'text-light-on-primary dark:text-dark-on-primary'
                       : 'text-light-muted'
                   }`}
                 >
                   {sym}
-                </button>
+                </SlidingTabButton>
               ))}
-            </div>
+            </SlidingTabList>
           </div>
         </div>
       </section>
@@ -398,23 +380,25 @@ export default function SettingsPage() {
         <h2 className="font-headline text-headline-md-mobile uppercase">
           GLOBAL OVERLOAD INCREMENT
         </h2>
-        <div className="editorial-border grid grid-cols-4 rounded-sm bg-light-subtle dark:bg-dark-subtle p-0.5 gap-0.5">
+        <SlidingTabList id="settings-increment-tabs" role="group" aria-label="Global overload increment" className="editorial-border grid grid-cols-4 rounded-sm bg-light-subtle dark:bg-dark-subtle p-0.5 gap-0.5">
           {[1.0, 1.25, 2.5, 5.0].map((step) => (
-            <button
+            <SlidingTabButton
               key={step}
-              type="button"
+              role="button"
+              active={prefs.default_weight_increment_kg === step}
+              layoutId="settings-increment-tab"
               onClick={() => void updatePreferences({ default_weight_increment_kg: step })}
               className={`py-1.5 rounded-sm font-mono text-label-sm ${
                 prefs.default_weight_increment_kg === step
-                  ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+                  ? 'text-light-on-primary dark:text-dark-on-primary'
                   : 'text-light-muted'
               }`}
             >
               +{step} kg
-            </button>
+            </SlidingTabButton>
           ))}
-        </div>
-        <div className="flex items-center gap-2">
+        </SlidingTabList>
+        <div className="flex flex-wrap items-center gap-2">
           <label className="font-mono text-label-sm uppercase text-light-muted">
             CUSTOM DEFAULT (KG):
           </label>
@@ -422,16 +406,17 @@ export default function SettingsPage() {
             type="number"
             step="0.25"
             min="0.25"
+            max="50"
             value={prefs.default_weight_increment_kg}
             onChange={(e) =>
               void updatePreferences({
-                default_weight_increment_kg: Math.max(0.25, Number(e.target.value) || 2.5),
+                default_weight_increment_kg: Math.min(50, Math.max(0.25, Number(e.target.value) || 2.5)),
               })
             }
-            className="editorial-border w-24 px-2 py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-mono-md tabular-nums"
+            className="editorial-border w-24 min-h-[44px] md:min-h-0 px-2 py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-mono-md tabular-nums"
           />
           <span className="font-mono text-label-sm text-light-muted">
-            Individual lifts can override in Workout Lab.
+            Max 50 kg • Individual lifts override in Workout Lab.
           </span>
         </div>
       </section>
@@ -451,22 +436,23 @@ export default function SettingsPage() {
             </h2>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <button
+            <MotionButton
               type="button"
+              magnetic
               disabled={pushBusy}
               onClick={() => void handleEnablePush()}
               className="tactile-keycap px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center gap-1.5 disabled:opacity-60"
             >
               <Bell className="w-3.5 h-3.5" /> {pushBusy ? 'Syncing...' : 'Enable PWA Push'}
-            </button>
-            <button
+            </MotionButton>
+            <MotionButton
               type="button"
               disabled={testBusy}
               onClick={() => void handleSendTestNotification()}
               className="editorial-border px-3 py-1.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1.5 disabled:opacity-60"
             >
               <Send className="w-3.5 h-3.5" /> {testBusy ? 'Sending...' : 'Send Test Notification'}
-            </button>
+            </MotionButton>
           </div>
         </div>
 
@@ -499,10 +485,14 @@ export default function SettingsPage() {
               className="w-4 h-4 shrink-0"
             />
           </label>
-          {snapshot.notificationSchedules.map((sched) => (
-            <label
+          {[...snapshot.notificationSchedules]
+            .sort((a, b) => a.trigger_time.localeCompare(b.trigger_time))
+            .map((sched) => (
+            <motion.label
               key={sched.id}
-              className="py-3 px-1 flex items-center justify-between gap-3 cursor-pointer hover:bg-light-subtle/30 dark:hover:bg-dark-subtle/30 transition-colors"
+              layout
+              transition={prefersReduced ? { duration: 0 } : SWISS_SPRING_LAYOUT}
+              className="py-3 px-1 min-h-[44px] flex items-center justify-between gap-3 cursor-pointer hover:bg-light-subtle/30 dark:hover:bg-dark-subtle/30 transition-colors"
             >
               <div className="min-w-0">
                 <span className="font-label text-label-lg block truncate">{sched.label}</span>
@@ -514,9 +504,9 @@ export default function SettingsPage() {
                 type="checkbox"
                 checked={sched.enabled}
                 onChange={(e) => void toggleNotificationSchedule(sched.id, e.target.checked)}
-                className="w-4 h-4 shrink-0"
+                className="w-5 h-5 md:w-4 md:h-4 shrink-0"
               />
-            </label>
+            </motion.label>
           ))}
         </div>
       </section>
@@ -570,7 +560,7 @@ export default function SettingsPage() {
                 )}
               </button>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5" role="radiogroup" aria-label="Coach Voice Preset">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5" role="radiogroup" aria-label="Coach Voice Preset">
               {VOICE_PRESETS.map((preset) => {
                 const active = normalizeVoicePreset(prefs.ai_voice_preset) === preset.id;
                 return (
@@ -580,13 +570,13 @@ export default function SettingsPage() {
                     role="radio"
                     aria-checked={active}
                     onClick={() => void updatePreferences({ ai_voice_preset: preset.id })}
-                    className={`border px-2.5 py-2 rounded-sm font-mono text-label-sm text-left transition-colors ${
+                    className={`border min-h-[44px] md:min-h-0 px-3 py-2 rounded-sm font-mono text-label-sm text-left transition-colors ${
                       active
                         ? 'border-transparent bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
                         : 'border-light-border-ink/25 dark:border-dark-border-ink/35 bg-light-subtle/60 dark:bg-dark-subtle/60 hover:bg-light-subtle dark:hover:bg-dark-subtle'
                     }`}
                   >
-                    <span className="block font-bold uppercase truncate">{preset.label}</span>
+                    <span className="block font-bold uppercase leading-snug">{preset.label}</span>
                   </button>
                 );
               })}
@@ -678,12 +668,14 @@ export default function SettingsPage() {
             <span className="font-mono text-label-sm text-light-muted dark:text-dark-muted">
               {memoryStatus ?? 'Included in every AI Coach prompt for personalized guidance.'}
             </span>
-            <button
+            <MotionButton
               type="submit"
-              className="tactile-keycap px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase shrink-0"
+              magnetic
+              outerClassName="shrink-0"
+              className="tactile-keycap px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center"
             >
               Save Memory
-            </button>
+            </MotionButton>
           </div>
         </form>
 
@@ -708,12 +700,12 @@ export default function SettingsPage() {
               }
               className="editorial-border flex-1 px-3 py-1.5 rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-mono text-mono-md"
             />
-            <button
+            <MotionButton
               type="submit"
               className="tactile-keycap px-3 py-1.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase"
             >
               {byokSaved ? 'Encrypted!' : 'Store Key'}
-            </button>
+            </MotionButton>
           </div>
         </form>
 
@@ -743,13 +735,13 @@ export default function SettingsPage() {
                       REVERTED
                     </span>
                   ) : (
-                    <button
+                    <MotionButton
                       type="button"
                       onClick={() => void undoCoachAudit(entry.id)}
                       className="tactile-keycap px-2.5 py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1 shrink-0"
                     >
                       <RotateCcw className="w-3 h-3" /> Undo
-                    </button>
+                    </MotionButton>
                   )}
                 </div>
               ))}
@@ -758,97 +750,7 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      {/* 5. 2-User Partner Pulse */}
-      <section
-        aria-label="2-User Partner Pulse"
-        className="editorial-card rounded bg-light-surface dark:bg-dark-surface p-4 md:p-5 flex flex-col gap-3"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <span className="font-mono text-label-sm uppercase text-light-muted dark:text-dark-muted inline-flex items-center gap-1">
-              <Users className="w-3.5 h-3.5" /> ACCOUNTABILITY DUO
-            </span>
-            <h2 className="font-headline text-headline-md-mobile uppercase">
-              2-USER PARTNER PULSE
-            </h2>
-          </div>
-          <button
-            type="button"
-            onClick={() => void refreshPartnerPulse()}
-            className="editorial-border px-2.5 py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase"
-          >
-            Refresh Pulse
-          </button>
-        </div>
-
-        <label className="flex items-center justify-between py-2 cursor-pointer gap-3 border-b border-light-border-ink/15 dark:border-dark-border-ink/25">
-          <div>
-            <span className="font-label text-label-lg block">Opt In to Partner Pulse</span>
-            <span className="font-mono text-label-sm text-light-muted dark:text-dark-muted block">
-              Share your Day Rank, streak, and allow gym nudges with your paired partner
-            </span>
-          </div>
-          <input
-            type="checkbox"
-            checked={Boolean(prefs.partner_nudge_enabled)}
-            onChange={(e) => void handleTogglePartnerOptIn(e.target.checked)}
-            className="w-4 h-4 shrink-0"
-          />
-        </label>
-
-        <div className="rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 border-l-2 border-light-success dark:border-dark-success px-3 py-2 flex items-start gap-2">
-          <Shield className="w-4 h-4 text-light-success dark:text-dark-success shrink-0 mt-0.5" />
-          <p className="font-mono text-label-sm text-light-muted dark:text-dark-muted">
-            Privacy Guarantee: Biometrics, weights, calories, daily notes, progress photos, and
-            budget numbers never leave strict RLS. Only anonymized rank, streak, and nudges (≤140
-            chars) are shared.
-          </p>
-        </div>
-
-        {snapshot.partnerPulse?.partner_available && (
-          <div className="rounded-sm editorial-border bg-light-canvas dark:bg-dark-canvas p-3 flex flex-wrap items-center justify-between gap-2 font-mono text-label-sm">
-            <div>
-              <span className="font-bold uppercase block">
-                {snapshot.partnerPulse.display_name ?? 'Training Partner'}
-              </span>
-              <span className="text-light-muted dark:text-dark-muted">
-                Streak: {snapshot.partnerPulse.streak_days}d • Latest Rank:{' '}
-                {snapshot.partnerPulse.latest_day_rank ?? 'Pending'}
-              </span>
-            </div>
-            <span className="px-2 py-0.5 rounded-sm bg-light-success/15 text-light-success dark:text-dark-success uppercase">
-              PAIRED
-            </span>
-          </div>
-        )}
-
-        <div className="flex flex-col sm:flex-row gap-2">
-          <input
-            type="text"
-            maxLength={140}
-            value={nudgeDraft}
-            onChange={(e) => setNudgeDraft(e.target.value)}
-            placeholder="Quick gym nudge (<=140 chars)"
-            className="editorial-border flex-1 px-3 py-1.5 rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-body text-body-md"
-          />
-          <button
-            type="button"
-            disabled={nudgeBusy}
-            onClick={() => void handleSendGymNudge()}
-            className="tactile-keycap px-4 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-60"
-          >
-            <Send className="w-3.5 h-3.5" />
-            {nudgeBusy ? 'Sending...' : 'Send Gym Nudge'}
-          </button>
-        </div>
-        {nudgeStatus && (
-          <span className="font-mono text-label-sm text-light-muted dark:text-dark-muted">
-            {nudgeStatus}
-          </span>
-        )}
-      </section>
-
-      {/* 6. Appearance, Motion & PQC Backup Export */}
+      {/* 5. Appearance, Motion & PQC Backup Export */}
       <section className="editorial-card rounded bg-light-surface dark:bg-dark-surface p-4 md:p-5 flex flex-col gap-3">
         <h2 className="font-headline text-headline-md-mobile uppercase">
           APPEARANCE, MOTION &amp; PQC BACKUP
@@ -862,22 +764,24 @@ export default function SettingsPage() {
                 Applied synchronously before first paint (zero reload flicker)
               </span>
             </div>
-            <div className="flex items-center gap-1.5">
+            <SlidingTabList id="settings-theme-tabs" role="group" aria-label="Theme preference" className="flex items-center gap-1.5">
               {(['light', 'dark', 'system'] as const).map((mode) => (
-                <button
+                <SlidingTabButton
                   key={mode}
-                  type="button"
+                  role="button"
+                  active={prefs.theme_mode === mode}
+                  layoutId="settings-theme-tab"
                   onClick={() => void updatePreferences({ theme_mode: mode })}
                   className={`editorial-border px-2.5 py-1 rounded-sm font-mono text-label-sm uppercase ${
                     prefs.theme_mode === mode
-                      ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+                      ? 'text-light-on-primary dark:text-dark-on-primary'
                       : 'bg-light-subtle dark:bg-dark-subtle'
                   }`}
                 >
                   {mode}
-                </button>
+                </SlidingTabButton>
               ))}
-            </div>
+            </SlidingTabList>
           </div>
           <label className="flex items-center justify-between py-3 cursor-pointer">
             <span className="font-label text-label-lg">Web Audio Micro-Chimes</span>
@@ -963,13 +867,14 @@ export default function SettingsPage() {
               placeholder="Backup passphrase (8+ chars)"
               className="editorial-border flex-1 px-3 py-1.5 rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-mono text-mono-md"
             />
-            <button
+            <MotionButton
               type="button"
+              magnetic
               onClick={handleExportEncryptedBackup}
               className="tactile-keycap px-4 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center gap-1.5"
             >
               <Download className="w-3.5 h-3.5" /> Export .lbos.enc
-            </button>
+            </MotionButton>
           </div>
           {backupStatus && (
             <span className="font-mono text-label-sm text-light-muted">{backupStatus}</span>
@@ -987,13 +892,13 @@ export default function SettingsPage() {
           <h2 className="font-headline text-headline-md-mobile uppercase">
             ACCOUNT PASSWORD &amp; SESSION
           </h2>
-          <button
+          <MotionButton
             type="button"
             onClick={handleSignOut}
             className="editorial-border px-3 py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1.5"
           >
             <LogOut className="w-3.5 h-3.5" /> Sign Out
-          </button>
+          </MotionButton>
         </div>
 
         <form onSubmit={handleChangePassword} className="flex flex-col sm:flex-row gap-2">
@@ -1005,25 +910,26 @@ export default function SettingsPage() {
             placeholder="New password (8+ chars)"
             className="editorial-border flex-1 px-3 py-1.5 rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-mono text-mono-md"
           />
-          <button
+          <MotionButton
             type="submit"
-            className="tactile-keycap px-4 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase"
+            magnetic
+            className="tactile-keycap px-4 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center"
           >
             Change Password
-          </button>
+          </MotionButton>
         </form>
         {passwordStatus && (
           <span className="font-mono text-label-sm text-light-muted">{passwordStatus}</span>
         )}
         <div className="pt-2 border-t border-light-border-ink/15 dark:border-dark-border-ink/25">
-          <button
+          <MotionButton
             type="button"
             onClick={replayTour}
             className="editorial-border w-full py-2 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center justify-center gap-1.5"
           >
             <BookOpen className="w-3.5 h-3.5" />
             Replay App Functionality Tutorial
-          </button>
+          </MotionButton>
         </div>
       </section>
     </AppShell>

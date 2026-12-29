@@ -21,6 +21,8 @@ const LedgerSchema = z.discriminatedUnion('type', [
       qty_per_month: z.number().min(0).max(10000),
       unit_price: z.number().min(0).max(100000),
       notes: z.string().max(240).nullable().optional(),
+      sort_order: z.number().int().min(0).max(500).optional(),
+      is_active: z.boolean().optional(),
     }),
   }),
   z.object({
@@ -68,6 +70,8 @@ export async function POST(req: Request) {
             qty_per_month: data.item.qty_per_month,
             unit_price: data.item.unit_price,
             notes: data.item.notes ?? null,
+            ...(data.item.sort_order !== undefined ? { sort_order: data.item.sort_order } : {}),
+            ...(data.item.is_active !== undefined ? { is_active: data.item.is_active } : {}),
           })
           .eq('id', data.item.id)
           .eq('user_id', user.id)

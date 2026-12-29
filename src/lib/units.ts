@@ -118,7 +118,6 @@ export const DEFAULT_PREFERENCES: Omit<UserPreferences, 'user_id'> = {
   ai_hd_voice_enabled: false,
   coach_memory: '',
   smart_adaptive_reminders: true,
-  partner_nudge_enabled: false,
   rest_timer_sound_enabled: true,
   rest_timer_vibrate_enabled: true,
   rest_timer_notify_enabled: true,

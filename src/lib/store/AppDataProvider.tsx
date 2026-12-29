@@ -62,7 +62,6 @@ import type {
   ExtraFoodItem,
   Habit,
   MealScheduleBlock,
-  PartnerPulse,
   ProgressSnapshot,
   ProposedCoachAction,
   RecentWorkoutSet,
@@ -108,10 +107,26 @@ export interface CoachErrorState {
   code?: 'offline' | 'timeout' | 'rate_limit' | 'empty' | 'validation' | 'server' | 'interrupted';
 }
 
+export interface DeletedUndoState {
+  id: string;
+  label: string;
+  kind: 'habit' | 'food_log' | 'budget_item' | 'progress_snapshot';
+}
+
+export interface MutationNoticeState {
+  id: string;
+  message: string;
+}
+
 interface AppDataContextValue {
   snapshot: AppSnapshot;
   loading: boolean;
   syncError: { category: 'auth' | 'permission' | 'network' | 'bootstrap'; message: string } | null;
+  mutationNotice: MutationNoticeState | null;
+  dismissMutationNotice: () => void;
+  lastDeletedUndo: DeletedUndoState | null;
+  triggerDeleteUndo: () => Promise<void>;
+  dismissDeleteUndo: () => void;
   retryBootstrap: () => Promise<void>;
   refreshBootstrap: () => Promise<void>;
   tourOpen: boolean;
@@ -202,9 +217,6 @@ interface AppDataContextValue {
     weightKg?: number | null
   ) => Promise<ProgressSnapshot | null>;
   deleteProgressSnapshot: (id: string) => Promise<void>;
-  refreshPartnerPulse: () => Promise<PartnerPulse | null>;
-  sendPartnerNudge: (msg: string) => Promise<boolean>;
-  lastNudgeError: string | null;
   lastAutoRegenNotice: AutoRegenNotice | null;
   dismissAutoRegenNotice: () => void;
   triggerPlanRegeneration: (
@@ -399,6 +411,50 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
   );
   const [loading, setLoading] = useState(true);
   const [syncError, setSyncError] = useState<AppDataContextValue['syncError']>(null);
+  const [mutationNotice, setMutationNotice] = useState<MutationNoticeState | null>(null);
+  const dismissMutationNotice = useCallback(() => setMutationNotice(null), []);
+  const [lastDeletedUndo, setLastDeletedUndo] = useState<DeletedUndoState | null>(null);
+  const pendingDeleteRestoreRef = useRef<(() => Promise<void>) | null>(null);
+  const deleteUndoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const bootstrapInFlightRef = useRef<Promise<void> | null>(null);
+
+  const dismissDeleteUndo = useCallback(() => {
+    if (deleteUndoTimerRef.current) {
+      clearTimeout(deleteUndoTimerRef.current);
+      deleteUndoTimerRef.current = null;
+    }
+    pendingDeleteRestoreRef.current = null;
+    setLastDeletedUndo(null);
+  }, []);
+
+  const triggerDeleteUndo = useCallback(async () => {
+    const restore = pendingDeleteRestoreRef.current;
+    if (deleteUndoTimerRef.current) {
+      clearTimeout(deleteUndoTimerRef.current);
+      deleteUndoTimerRef.current = null;
+    }
+    pendingDeleteRestoreRef.current = null;
+    setLastDeletedUndo(null);
+    if (restore) {
+      await restore();
+    }
+  }, []);
+
+  const registerDeleteUndo = useCallback(
+    (entry: DeletedUndoState, restore: () => Promise<void>) => {
+      if (deleteUndoTimerRef.current) {
+        clearTimeout(deleteUndoTimerRef.current);
+      }
+      pendingDeleteRestoreRef.current = restore;
+      setLastDeletedUndo(entry);
+      deleteUndoTimerRef.current = setTimeout(() => {
+        pendingDeleteRestoreRef.current = null;
+        setLastDeletedUndo((curr) => (curr?.id === entry.id ? null : curr));
+      }, 10000);
+    },
+    []
+  );
+
   const [tourOpen, setTourOpen] = useState(false);
   const [offlineQueueCount, setOfflineQueueCount] = useState(0);
   const [isOnline, setIsOnline] = useState(true);
@@ -411,10 +467,8 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
   const coachInFlightRef = useRef(false);
   const coachLastDispatchRef = useRef<{ key: string; at: number } | null>(null);
   const dismissedCoachErrIdsRef = useRef<Set<string>>(new Set());
-  const [lastNudgeError, setLastNudgeError] = useState<string | null>(null);
   const [lastAutoRegenNotice, setLastAutoRegenNotice] = useState<AutoRegenNotice | null>(null);
   const [todayWorkoutSession, setTodayWorkoutSession] = useState<AppDataContextValue['todayWorkoutSession']>(null);
-  const nudgeInFlightRef = useRef(false);
 
   const dismissAutoRegenNotice = useCallback(() => setLastAutoRegenNotice(null), []);
 
@@ -438,6 +492,9 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
 
   // Apply theme & reduced motion classes to <html> and keep synchronous localStorage + color-scheme synced
   useEffect(() => {
+    if (loading && !mutatedKeysRef.current.has('preferences')) {
+      return;
+    }
     const mode = snapshot.preferences.theme_mode ?? 'light';
     if (typeof window !== 'undefined') {
       try {
@@ -475,14 +532,18 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
     const onChange = () => applyEffectiveTheme();
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
-  }, [snapshot.preferences.theme_mode, snapshot.preferences.reduced_motion]);
+  }, [loading, snapshot.preferences.theme_mode, snapshot.preferences.reduced_motion]);
 
   const runBootstrap = useCallback(async () => {
-    setSyncError(null);
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    try {
-      const localToday = typeof window !== 'undefined' ? getLocalIsoDate() : getTodayIsoDate();
-      const res = await fetch(`/api/bootstrap?date=${localToday}`, { cache: 'no-store' });
+    if (bootstrapInFlightRef.current) {
+      return bootstrapInFlightRef.current;
+    }
+    const exec = (async () => {
+      setSyncError(null);
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      try {
+        const localToday = typeof window !== 'undefined' ? getLocalIsoDate() : getTodayIsoDate();
+        const res = await fetch(`/api/bootstrap?date=${localToday}`, { cache: 'no-store' });
       if (res.status === 401) {
         // Local unauthenticated preview mode keeps local snapshot cleanly
         return;
@@ -554,10 +615,8 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
         });
 
         if (payload.data.authenticated && !payload.data.tourCompleted) {
-          const localSeen =
-            typeof window !== 'undefined' &&
-            window.localStorage.getItem(`leanbulk_tour_seen_${payload.data.userId}`) === 'true';
-          if (!localSeen) {
+          const alreadyCompletedLocally = mutatedKeysRef.current.has('tourCompleted') && snapshotRef.current.tourCompleted;
+          if (!alreadyCompletedLocally) {
             setTourOpen(true);
           }
         }
@@ -568,6 +627,13 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
         message: err instanceof Error ? err.message : 'Network error during telemetry sync.',
       });
     }
+    })();
+    bootstrapInFlightRef.current = exec.finally(() => {
+      if (bootstrapInFlightRef.current === exec) {
+        bootstrapInFlightRef.current = null;
+      }
+    });
+    return bootstrapInFlightRef.current;
   }, []);
 
   // Hydrate from IndexedDB + optional Supabase /api/bootstrap
@@ -611,7 +677,8 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
           snapshotRef.current = preHydrated;
           setSnapshot(preHydrated);
         }
-        const scopedCached = (await loadLocalSnapshot<AppSnapshot>(getSnapshotStorageKey(lastUserId))) ?? syncCached;
+        const scopedCached =
+          syncCached ?? (await loadLocalSnapshot<AppSnapshot>(getSnapshotStorageKey(lastUserId)));
         const legacyCached =
           !scopedCached && lastUserId === 'local-athlete-a'
             ? await loadLocalSnapshot<AppSnapshot>(SNAPSHOT_STORAGE_KEY)
@@ -774,6 +841,12 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
               body: payloadBody,
             });
             setOfflineQueueCount(count);
+          } else if (res.status === 400) {
+            const errJson = await res.json().catch(() => null);
+            setMutationNotice({
+              id: crypto.randomUUID(),
+              message: errJson?.error || 'Value outside allowed range — change was rejected.',
+            });
           } else if (res.status !== 401) {
             const errJson = await res.json().catch(() => null);
             setSyncError({
@@ -1112,41 +1185,136 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
 
   const upsertHabit = useCallback(
     async (habit: Partial<Habit> & { title: string; xp_value: number }) => {
+      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const resolvedId = habit.id && uuidPattern.test(habit.id) ? habit.id : crypto.randomUUID();
+      const curr = snapshotRef.current;
+      const existing = curr.habits.find((h) => h.id === habit.id || h.id === resolvedId);
+      const nextHabit: Habit = existing
+        ? {
+            ...existing,
+            ...habit,
+            id: existing.id,
+          }
+        : {
+            id: resolvedId,
+            user_id: curr.userId,
+            slug: habit.slug || `${habit.title.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${Date.now()}`,
+            title: habit.title,
+            xp_value: habit.xp_value,
+            habit_type: habit.habit_type ?? 'boolean',
+            target_numeric: habit.target_numeric ?? null,
+            sort_order: habit.sort_order ?? curr.habits.length + 1,
+            is_active: habit.is_active ?? true,
+          };
+
       persistSnapshot((prev) => {
-        const existingIdx = habit.id ? prev.habits.findIndex((h) => h.id === habit.id) : -1;
+        const existingIdx = prev.habits.findIndex((h) => h.id === nextHabit.id);
         if (existingIdx >= 0) {
           const next = [...prev.habits];
-          next[existingIdx] = { ...next[existingIdx], ...habit };
+          next[existingIdx] = nextHabit;
           return { ...prev, habits: next };
         }
-        const newHabit: Habit = {
-          id: `h-${crypto.randomUUID().slice(0, 8)}`,
-          user_id: prev.userId,
-          slug: habit.title.toLowerCase().replace(/[^a-z0-9]+/g, '_'),
-          title: habit.title,
-          xp_value: habit.xp_value,
-          habit_type: habit.habit_type ?? 'boolean',
-          target_numeric: habit.target_numeric ?? null,
-          sort_order: prev.habits.length + 1,
-          is_active: true,
-        };
-        return { ...prev, habits: [...prev.habits, newHabit] };
+        return { ...prev, habits: [...prev.habits, nextHabit] };
       });
-      await dispatchServerMutation('/api/settings', 'POST', { type: 'habit_upsert', habit });
+      await dispatchServerMutation('/api/settings', 'POST', {
+        type: 'habit_upsert',
+        habit: {
+          id: uuidPattern.test(nextHabit.id) ? nextHabit.id : undefined,
+          slug: nextHabit.slug,
+          title: nextHabit.title,
+          xp_value: nextHabit.xp_value,
+          habit_type: nextHabit.habit_type,
+          target_numeric: nextHabit.target_numeric,
+          sort_order: nextHabit.sort_order,
+          is_active: nextHabit.is_active,
+        },
+      });
     },
     [persistSnapshot, dispatchServerMutation]
   );
 
   const removeHabit = useCallback(
     async (habitId: string) => {
-      persistSnapshot((prev) => ({
-        ...prev,
-        habits: prev.habits.filter((h) => h.id !== habitId),
-        completedHabitIds: prev.completedHabitIds.filter((id) => id !== habitId),
-      }));
-      await dispatchServerMutation('/api/settings', 'POST', { type: 'habit_delete', habitId });
+      const curr = snapshotRef.current;
+      const removedIndex = curr.habits.findIndex((h) => h.id === habitId);
+      const removedHabit = removedIndex >= 0 ? curr.habits[removedIndex] : null;
+      const wasCompleted = curr.completedHabitIds.includes(habitId);
+
+      persistSnapshot((prev) => {
+        const nextHabitIds = prev.completedHabitIds.filter((id) => id !== habitId);
+        const nextHabits = prev.habits.filter((h) => h.id !== habitId);
+        const nextScore = computeDailyCheckinScore(nextHabits, new Set(nextHabitIds));
+        return {
+          ...prev,
+          habits: nextHabits,
+          completedHabitIds: nextHabitIds,
+          todayCheckin: {
+            ...prev.todayCheckin,
+            total_xp: nextScore.totalXp,
+            completion_pct: nextScore.completionPct,
+            day_rank: nextScore.dayRank,
+          },
+        };
+      });
+
+      if (removedHabit) {
+        registerDeleteUndo(
+          { id: crypto.randomUUID(), label: `Removed "${removedHabit.title}"`, kind: 'habit' },
+          async () => {
+            persistSnapshot((prev) => {
+              if (prev.habits.some((h) => h.id === removedHabit.id)) return prev;
+              const nextHabits = [...prev.habits];
+              const insertAt = Math.min(Math.max(0, removedIndex), nextHabits.length);
+              nextHabits.splice(insertAt, 0, removedHabit);
+              const nextCompleted =
+                wasCompleted && !prev.completedHabitIds.includes(removedHabit.id)
+                  ? [...prev.completedHabitIds, removedHabit.id]
+                  : prev.completedHabitIds;
+              const nextScore = computeDailyCheckinScore(nextHabits, new Set(nextCompleted));
+              return {
+                ...prev,
+                habits: nextHabits,
+                completedHabitIds: nextCompleted,
+                todayCheckin: {
+                  ...prev.todayCheckin,
+                  total_xp: nextScore.totalXp,
+                  completion_pct: nextScore.completionPct,
+                  day_rank: nextScore.dayRank,
+                },
+              };
+            });
+            const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+            await dispatchServerMutation('/api/settings', 'POST', {
+              type: 'habit_upsert',
+              habit: {
+                ...(uuidPattern.test(removedHabit.id) ? { id: removedHabit.id } : {}),
+                slug: removedHabit.slug,
+                title: removedHabit.title,
+                xp_value: removedHabit.xp_value,
+                habit_type: removedHabit.habit_type,
+                target_numeric: removedHabit.target_numeric,
+                sort_order: removedHabit.sort_order,
+                is_active: removedHabit.is_active,
+              },
+            });
+            if (wasCompleted && uuidPattern.test(removedHabit.id)) {
+              await dispatchServerMutation('/api/checkin/toggle', 'POST', {
+                habitId: removedHabit.id,
+                checkinDate: snapshotRef.current.todayDate,
+                done: true,
+                clientMutationId: crypto.randomUUID(),
+              });
+            }
+          }
+        );
+      }
+
+      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      if (uuidPattern.test(habitId)) {
+        await dispatchServerMutation('/api/settings', 'POST', { type: 'habit_delete', habitId });
+      }
     },
-    [persistSnapshot, dispatchServerMutation]
+    [persistSnapshot, dispatchServerMutation, registerDeleteUndo]
   );
 
   const triggerPlanRegeneration = useCallback(
@@ -1632,21 +1800,32 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
 
   const addMealBlock = useCallback(
     async (block: Omit<MealScheduleBlock, 'id' | 'user_id' | 'sort_order' | 'is_active'>) => {
+      const curr = snapshotRef.current;
+      const newBlock: MealScheduleBlock = {
+        ...block,
+        id: crypto.randomUUID(),
+        user_id: curr.userId,
+        sort_order: curr.mealBlocks.length + 1,
+        is_active: true,
+      };
       persistSnapshot((prev) => ({
         ...prev,
-        mealBlocks: [
-          ...prev.mealBlocks,
-          {
-            ...block,
-            id: `mb-${crypto.randomUUID().slice(0, 8)}`,
-            user_id: prev.userId,
-            sort_order: prev.mealBlocks.length + 1,
-            is_active: true,
-          },
-        ].sort((a, b) => a.block_time.localeCompare(b.block_time)),
+        mealBlocks: [...prev.mealBlocks, newBlock].sort((a, b) =>
+          a.block_time.localeCompare(b.block_time)
+        ),
       }));
+      await dispatchServerMutation('/api/food/log', 'POST', {
+        action: 'add_meal_block',
+        id: newBlock.id,
+        block_time: newBlock.block_time,
+        title: newBlock.title,
+        description: newBlock.description,
+        estimated_kcal: newBlock.estimated_kcal,
+        estimated_protein_g: newBlock.estimated_protein_g,
+        sort_order: newBlock.sort_order,
+      });
     },
-    [persistSnapshot]
+    [persistSnapshot, dispatchServerMutation]
   );
 
   const addExtraFoodLog = useCallback(
@@ -1663,11 +1842,14 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       const total_carbs_g = Math.round(payload.items.reduce((s, i) => s + i.carbs_g, 0) * 10) / 10;
       const total_fat_g = Math.round(payload.items.reduce((s, i) => s + i.fat_g, 0) * 10) / 10;
 
+      const logId = crypto.randomUUID();
+      const loggedAt = new Date().toISOString();
+
       const newLog = {
-        id: `ef-${crypto.randomUUID().slice(0, 8)}`,
+        id: logId,
         user_id: curr.userId,
         log_date: curr.todayDate,
-        logged_at: new Date().toISOString(),
+        logged_at: loggedAt,
         input_mode: payload.input_mode,
         raw_query: payload.raw_query ?? null,
         storage_image_path: payload.storage_image_path ?? null,
@@ -1698,6 +1880,8 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       autoSyncNutritionHabits(plannedKcal + extraKcal, plannedPro + extraPro);
 
       await dispatchServerMutation('/api/food/log', 'POST', {
+        id: logId,
+        logged_at: loggedAt,
         logDate: curr.todayDate,
         input_mode: payload.input_mode,
         raw_query: payload.raw_query,
@@ -1711,13 +1895,63 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
 
   const deleteExtraFoodLog = useCallback(
     async (logId: string) => {
+      const curr = snapshotRef.current;
+      const removedIndex = curr.extraFoodLogs.findIndex((l) => l.id === logId);
+      const removedLog = removedIndex >= 0 ? curr.extraFoodLogs[removedIndex] : null;
+
       persistSnapshot((prev) => ({
         ...prev,
         extraFoodLogs: prev.extraFoodLogs.filter((l) => l.id !== logId),
       }));
-      await dispatchServerMutation('/api/food/log', 'DELETE', { logId });
+
+      if (removedLog) {
+        const labelText = removedLog.items_json?.[0]?.name || 'Extra food log';
+        registerDeleteUndo(
+          { id: crypto.randomUUID(), label: `Removed "${labelText}"`, kind: 'food_log' },
+          async () => {
+            let restoredLogs = snapshotRef.current.extraFoodLogs;
+            persistSnapshot((prev) => {
+              if (prev.extraFoodLogs.some((l) => l.id === removedLog.id)) return prev;
+              const nextLogs = [...prev.extraFoodLogs];
+              const insertAt = Math.min(Math.max(0, removedIndex), nextLogs.length);
+              nextLogs.splice(insertAt, 0, removedLog);
+              restoredLogs = nextLogs;
+              return { ...prev, extraFoodLogs: nextLogs };
+            });
+
+            const after = snapshotRef.current;
+            const completedSet = new Set(after.completedMealBlockIds);
+            const plannedKcal = after.mealBlocks
+              .filter((b) => completedSet.has(b.id))
+              .reduce((s, b) => s + b.estimated_kcal, 0);
+            const plannedPro = after.mealBlocks
+              .filter((b) => completedSet.has(b.id))
+              .reduce((s, b) => s + Number(b.estimated_protein_g), 0);
+            const extraKcal = restoredLogs.reduce((s, l) => s + l.total_kcal, 0);
+            const extraPro = restoredLogs.reduce((s, l) => s + Number(l.total_protein_g), 0);
+            autoSyncNutritionHabits(plannedKcal + extraKcal, plannedPro + extraPro);
+
+            const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+            await dispatchServerMutation('/api/food/log', 'POST', {
+              ...(uuidPattern.test(removedLog.id) ? { id: removedLog.id } : {}),
+              logged_at: removedLog.logged_at,
+              logDate: removedLog.log_date,
+              input_mode: removedLog.input_mode,
+              raw_query: removedLog.raw_query ?? undefined,
+              storage_image_path: removedLog.storage_image_path,
+              items: removedLog.items_json,
+              ai_confidence: removedLog.ai_confidence ?? undefined,
+            });
+          }
+        );
+      }
+
+      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      if (uuidPattern.test(logId)) {
+        await dispatchServerMutation('/api/food/log', 'DELETE', { logId });
+      }
     },
-    [persistSnapshot, dispatchServerMutation]
+    [persistSnapshot, dispatchServerMutation, registerDeleteUndo, autoSyncNutritionHabits]
   );
 
   const clockBiometrics = useCallback(
@@ -1894,113 +2128,6 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
     [persistSnapshot, dispatchServerMutation]
   );
 
-  const refreshPartnerPulse = useCallback(async (): Promise<PartnerPulse | null> => {
-    if (!snapshotRef.current.authenticated) {
-      return snapshotRef.current.partnerPulse ?? null;
-    }
-    try {
-      const res = await fetch('/api/partner', { cache: 'no-store' });
-      const json = await res.json().catch(() => null);
-      if (res.ok && json?.ok) {
-        const pulse = (json.data ?? null) as PartnerPulse | null;
-        persistSnapshot((prev) => ({ ...prev, partnerPulse: pulse }));
-        return pulse;
-      }
-    } catch {
-      // Transient offline / network errors handled cleanly
-    }
-    return snapshotRef.current.partnerPulse ?? null;
-  }, [persistSnapshot]);
-
-  const sendPartnerNudge = useCallback(
-    async (msg: string): Promise<boolean> => {
-      const trimmed = msg.trim().slice(0, 140);
-      if (!trimmed) {
-        setLastNudgeError('Enter a short message (1–140 chars).');
-        return false;
-      }
-      if (!snapshotRef.current.authenticated) {
-        setLastNudgeError('Sign in with your partner account to send nudges.');
-        return false;
-      }
-      if (nudgeInFlightRef.current) return false;
-      nudgeInFlightRef.current = true;
-      setLastNudgeError(null);
-
-      const optimisticId = `nudge-opt-${crypto.randomUUID().slice(0, 6)}`;
-      const optimisticNudge = {
-        id: optimisticId,
-        sender_id: snapshotRef.current.userId,
-        recipient_id: 'partner',
-        is_from_me: true,
-        message: trimmed,
-        created_at: new Date().toISOString(),
-      };
-
-      // Instant optimistic update for zero perceived lag
-      persistSnapshot((prev) => ({
-        ...prev,
-        partnerPulse: prev.partnerPulse
-          ? {
-              ...prev.partnerPulse,
-              recent_nudges: [optimisticNudge, ...(prev.partnerPulse.recent_nudges ?? [])].slice(0, 10),
-            }
-          : prev.partnerPulse,
-      }));
-
-      try {
-        const res = await fetch('/api/partner', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: trimmed }),
-        });
-        const json = await res.json().catch(() => null);
-        if (!res.ok || !json?.ok) {
-          persistSnapshot((prev) => ({
-            ...prev,
-            partnerPulse: prev.partnerPulse
-              ? {
-                  ...prev.partnerPulse,
-                  recent_nudges: (prev.partnerPulse.recent_nudges ?? []).filter((n) => n.id !== optimisticId),
-                }
-              : prev.partnerPulse,
-          }));
-          setLastNudgeError(json?.error || 'Partner has not opted into Partner Pulse yet.');
-          return false;
-        }
-        if (json.data) {
-          persistSnapshot((prev) => ({
-            ...prev,
-            partnerPulse: prev.partnerPulse
-              ? {
-                  ...prev.partnerPulse,
-                  recent_nudges: (prev.partnerPulse.recent_nudges ?? []).map((n) =>
-                    n.id === optimisticId ? json.data : n
-                  ),
-                }
-              : prev.partnerPulse,
-          }));
-        }
-        return true;
-      } catch {
-        persistSnapshot((prev) => ({
-          ...prev,
-          partnerPulse: prev.partnerPulse
-            ? {
-                ...prev.partnerPulse,
-                recent_nudges: (prev.partnerPulse.recent_nudges ?? []).filter((n) => n.id !== optimisticId),
-              }
-            : prev.partnerPulse,
-        }));
-        setLastNudgeError('Network error sending nudge.');
-        return false;
-      } finally {
-        nudgeInFlightRef.current = false;
-      }
-    },
-    [persistSnapshot]
-  );
-
   const updateBudgetSettings = useCallback(
     async (patch: Partial<BudgetSettings>) => {
       persistSnapshot((prev) => ({
@@ -2075,6 +2202,7 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
             qty_per_month: normalizedItem.qty_per_month,
             unit_price: normalizedItem.unit_price,
             notes: normalizedItem.notes ?? null,
+            sort_order: normalizedItem.sort_order ?? snapshotRef.current.budgetItems.length + 1,
           },
         }
       );
@@ -2089,17 +2217,52 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
 
   const deleteBudgetItem = useCallback(
     async (itemId: string) => {
+      const curr = snapshotRef.current;
+      const removedIndex = curr.budgetItems.findIndex((i) => i.id === itemId);
+      const removedItem = removedIndex >= 0 ? curr.budgetItems[removedIndex] : null;
+
       persistSnapshot((prev) => ({
         ...prev,
         budgetItems: prev.budgetItems.filter((i) => i.id !== itemId),
       }));
+
+      if (removedItem) {
+        registerDeleteUndo(
+          { id: crypto.randomUUID(), label: `Removed "${removedItem.name}"`, kind: 'budget_item' },
+          async () => {
+            persistSnapshot((prev) => {
+              if (prev.budgetItems.some((i) => i.id === removedItem.id)) return prev;
+              const nextItems = [...prev.budgetItems];
+              const insertAt = Math.min(Math.max(0, removedIndex), nextItems.length);
+              nextItems.splice(insertAt, 0, removedItem);
+              return { ...prev, budgetItems: nextItems };
+            });
+            const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+            await dispatchServerMutation('/api/ledger', 'POST', {
+              type: 'budget_item_upsert',
+              item: {
+                ...(uuidPattern.test(removedItem.id) ? { id: removedItem.id } : {}),
+                name: removedItem.name,
+                unit: removedItem.unit,
+                qty_per_month: removedItem.qty_per_month,
+                unit_price: removedItem.unit_price,
+                notes: removedItem.notes ?? null,
+                sort_order: removedItem.sort_order ?? removedIndex + 1,
+                is_active: removedItem.is_active,
+              },
+            });
+            void triggerPlanRegeneration('food_ingredients');
+          }
+        );
+      }
+
       const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       if (uuidPattern.test(itemId)) {
         await dispatchServerMutation('/api/ledger', 'POST', { type: 'budget_item_delete', itemId });
       }
       void triggerPlanRegeneration('food_ingredients');
     },
-    [persistSnapshot, dispatchServerMutation, triggerPlanRegeneration]
+    [persistSnapshot, dispatchServerMutation, triggerPlanRegeneration, registerDeleteUndo]
   );
 
   const toggleGearOwned = useCallback(
@@ -3187,6 +3350,11 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       snapshot,
       loading,
       syncError,
+      mutationNotice,
+      dismissMutationNotice,
+      lastDeletedUndo,
+      triggerDeleteUndo,
+      dismissDeleteUndo,
       retryBootstrap: async () => {
         await flushPendingDebouncedMutations(false);
         mutatedKeysRef.current.clear();
@@ -3236,9 +3404,6 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       logWeeklyWeighIn,
       uploadProgressSnapshot,
       deleteProgressSnapshot,
-      refreshPartnerPulse,
-      sendPartnerNudge,
-      lastNudgeError,
       lastAutoRegenNotice,
       dismissAutoRegenNotice,
       triggerPlanRegeneration,
@@ -3262,6 +3427,11 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       snapshot,
       loading,
       syncError,
+      mutationNotice,
+      dismissMutationNotice,
+      lastDeletedUndo,
+      triggerDeleteUndo,
+      dismissDeleteUndo,
       runBootstrap,
       flushPendingDebouncedMutations,
       tourOpen,
@@ -3301,9 +3471,6 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       logWeeklyWeighIn,
       uploadProgressSnapshot,
       deleteProgressSnapshot,
-      refreshPartnerPulse,
-      sendPartnerNudge,
-      lastNudgeError,
       lastAutoRegenNotice,
       dismissAutoRegenNotice,
       triggerPlanRegeneration,

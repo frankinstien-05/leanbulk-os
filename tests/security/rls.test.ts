@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -119,5 +119,83 @@ describe('Database Schema, Allowlist, RLS & Strict Exclusion Audit', () => {
         confidence: 'high',
       })
     ).toThrow();
+  });
+
+  it('removes partner pulse endpoint and unauthenticated API calls reject with 401 when configured', async () => {
+    expect(fs.existsSync(path.join(root, 'src/app/api/partner/route.ts'))).toBe(false);
+
+    vi.doMock('@/lib/supabase/server', () => ({
+      isSupabaseConfigured: () => true,
+      getAuthenticatedUser: async () => null,
+      createClient: async () => {
+        throw new Error('Should not create client when unauthenticated');
+      },
+    }));
+
+    const { POST: chatPost } = await import('@/app/api/coach/chat/route');
+    const { POST: ttsPost } = await import('@/app/api/coach/tts/route');
+    const { POST: eqPost } = await import('@/app/api/coach/equipment-plan/route');
+    const { POST: textPost } = await import('@/app/api/food/estimate-text/route');
+    const { POST: imgPost } = await import('@/app/api/food/estimate-image/route');
+    const { POST: backupPost } = await import('@/app/api/backup/export/route');
+
+    const chatRes = await chatPost(
+      new Request('http://localhost/api/coach/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: 'hi' }),
+      })
+    );
+    expect(chatRes.status).toBe(401);
+
+    const ttsRes = await ttsPost(
+      new Request('http://localhost/api/coach/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'hello' }),
+      })
+    );
+    expect(ttsRes.status).toBe(401);
+
+    const textRes = await textPost(
+      new Request('http://localhost/api/food/estimate-text', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: '2 boiled eggs' }),
+      })
+    );
+    expect(textRes.status).toBe(401);
+
+    const fdImg = new FormData();
+    fdImg.append('image', new File([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0, 0, 0, 0, 0])], 'meal.png', { type: 'image/png' }));
+    const imgRes = await imgPost(
+      new Request('http://localhost/api/food/estimate-image', {
+        method: 'POST',
+        body: fdImg,
+      })
+    );
+    expect(imgRes.status).toBe(401);
+
+    const fdEq = new FormData();
+    fdEq.append('image', new File([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0, 0, 0, 0, 0])], 'gym.png', { type: 'image/png' }));
+    const eqRes = await eqPost(
+      new Request('http://localhost/api/coach/equipment-plan', {
+        method: 'POST',
+        body: fdEq,
+      })
+    );
+    expect(eqRes.status).toBe(401);
+
+    const backupRes = await backupPost(
+      new Request('http://localhost/api/backup/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passphrase: 'strong-passphrase', snapshot: {} }),
+      })
+    );
+    expect(backupRes.status).toBe(401);
+
+    vi.doUnmock('@/lib/supabase/server');
+    vi.resetModules();
   });
 });

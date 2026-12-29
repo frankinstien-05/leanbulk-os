@@ -40,7 +40,6 @@ export interface UserPreferences {
   ai_hd_voice_enabled: boolean;
   coach_memory: string;
   smart_adaptive_reminders: boolean;
-  partner_nudge_enabled: boolean;
   rest_timer_sound_enabled?: boolean;
   rest_timer_vibrate_enabled?: boolean;
   rest_timer_notify_enabled?: boolean;
@@ -323,25 +322,6 @@ export interface ProgressSnapshot {
   note: string;
   weight_kg: number | null;
   created_at: string;
-}
-
-export interface PartnerNudge {
-  id: string;
-  sender_id: string;
-  recipient_id: string;
-  is_from_me?: boolean;
-  message: string;
-  created_at: string;
-}
-
-export interface PartnerPulse {
-  partner_available: boolean;
-  self_enabled: boolean;
-  partner_nudge_enabled: boolean;
-  display_name: string | null;
-  latest_day_rank: DayRank | null;
-  streak_days: number;
-  recent_nudges: PartnerNudge[];
 }
 
 export interface RecentWorkoutSet {

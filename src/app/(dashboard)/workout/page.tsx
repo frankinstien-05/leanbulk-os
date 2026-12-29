@@ -16,7 +16,12 @@ import {
   Timer,
   X,
 } from 'lucide-react';
-import { motion, useReducedMotion } from 'framer-motion';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
+import { ExpandableSection } from '@/components/motion/ExpandableSection';
+import { MorphIcon } from '@/components/motion/MorphIcon';
+import { MotionButton } from '@/components/motion/MotionButton';
+import { SlidingTabButton, SlidingTabList } from '@/components/motion/SlidingTabs';
+import { SWISS_SPRING_LAYOUT } from '@/lib/motion-tokens';
 import { AppShell } from '@/components/swiss/AppShell';
 import { useAppData } from '@/lib/store/AppDataProvider';
 import {
@@ -619,9 +624,9 @@ export default function WorkoutPage() {
   return (
     <AppShell title="WORKOUT LAB" subtitle="DOUBLE PROGRESSION ENGINE">
       {/* Weekly Split Selector Strip */}
-      <div
+      <SlidingTabList
+        id="workout-split-tabs"
         className="flex items-center gap-1.5 overflow-x-auto pb-1"
-        role="tablist"
         aria-label="Weekly Split"
         data-workout-hydrated={workoutHydrated ? 'true' : 'false'}
       >
@@ -629,11 +634,10 @@ export default function WorkoutPage() {
           const active = day.day_of_week === selectedDow;
           const shortName = day.session_name.split('(')[0].trim();
           return (
-            <button
+            <SlidingTabButton
               key={day.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
+              active={active}
+              layoutId="workout-split-tab"
               onClick={() => {
                 userPickedDowRef.current = true;
                 selectedDowRef.current = day.day_of_week;
@@ -650,17 +654,17 @@ export default function WorkoutPage() {
                 };
                 void saveWorkoutDateSession(snapshot.userId, existing, day.day_of_week, todayLocalIsoRef.current);
               }}
-              className={`editorial-border shrink-0 px-3 py-1.5 rounded-sm font-mono text-label-sm uppercase ${
+              className={`editorial-border shrink-0 min-h-[44px] md:min-h-0 px-3 py-2 md:py-1.5 rounded-sm font-mono text-label-sm uppercase ${
                 active
-                  ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+                  ? 'text-light-on-primary dark:text-dark-on-primary'
                   : 'bg-light-surface dark:bg-dark-surface text-light-on-surface dark:text-dark-on-surface'
               }`}
             >
               {DAY_LABELS[day.day_of_week]} {shortName}
-            </button>
+            </SlidingTabButton>
           );
         })}
-      </div>
+      </SlidingTabList>
 
       {inputWarning && (
         <div
@@ -723,14 +727,15 @@ export default function WorkoutPage() {
 
         {fatigueAssessment.status === 'deload_recommended' && !deloadAppliedMsg && (
           <div className="pt-1">
-            <button
+            <MotionButton
               type="button"
+              magnetic
               disabled={deloadApplying}
               onClick={() => void handleApplyDeload()}
-              className="tactile-keycap px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase disabled:opacity-50"
+              className="tactile-keycap px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase disabled:opacity-50 inline-flex items-center justify-center"
             >
               {deloadApplying ? 'APPLYING...' : `Apply -${fatigueAssessment.suggestedDeloadPct}% Deload`}
-            </button>
+            </MotionButton>
           </div>
         )}
       </section>
@@ -772,35 +777,41 @@ export default function WorkoutPage() {
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           {REST_PRESETS.map((sec) => (
-            <button
+            <MotionButton
               key={sec}
               type="button"
               onClick={() => resetRest(sec)}
-              className={`border px-2 py-1 rounded-sm font-mono text-label-sm tabular-nums ${
+              className={`border min-h-[44px] md:min-h-0 px-2.5 md:px-2 py-1.5 md:py-1 rounded-sm font-mono text-label-sm tabular-nums ${
                 selectedPresetSec === sec && !restAlertActive
                   ? 'border-light-primary dark:border-dark-primary bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
                   : 'border-light-border-ink/30 dark:border-dark-border-ink/40 bg-light-subtle dark:bg-dark-subtle text-light-on-surface dark:text-dark-on-surface'
               }`}
             >
               {sec}s
-            </button>
+            </MotionButton>
           ))}
-          <button
+          <MotionButton
             type="button"
             onClick={pauseOrResumeRest}
-            className="tactile-keycap px-2.5 py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle text-light-on-surface dark:text-dark-on-surface font-mono text-label-sm uppercase inline-flex items-center gap-1"
+            className="tactile-keycap min-h-[44px] md:min-h-0 px-3 md:px-2.5 py-2 md:py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle text-light-on-surface dark:text-dark-on-surface font-mono text-label-sm uppercase inline-flex items-center gap-1"
           >
-            {restRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-            {restRunning ? 'PAUSE' : 'START'}
-          </button>
-          <button
+            <MorphIcon
+              active={restRunning}
+              inactiveIcon={<Play className="w-3.5 h-3.5" />}
+              activeIcon={<Pause className="w-3.5 h-3.5" />}
+              className="w-3.5 h-3.5"
+            />
+            <span>{restRunning ? 'PAUSE' : 'START'}</span>
+          </MotionButton>
+          <MotionButton
             type="button"
             onClick={() => resetRest()}
+            tooltip="Reset timer"
             aria-label="Reset rest timer"
-            className="border border-light-border-ink/30 dark:border-dark-border-ink/40 p-1.5 rounded-sm bg-light-surface dark:bg-dark-surface text-light-on-surface dark:text-dark-on-surface"
+            className="border border-light-border-ink/30 dark:border-dark-border-ink/40 min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 p-2 md:p-1.5 rounded-sm bg-light-surface dark:bg-dark-surface text-light-on-surface dark:text-dark-on-surface flex items-center justify-center"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-          </button>
+          </MotionButton>
         </div>
         </div>
       </section>
@@ -816,14 +827,15 @@ export default function WorkoutPage() {
               Equipment Filter ({equipmentDraft.length} active) {prefs.reference_workout_split ? '• Custom Split Saved' : ''}
             </span>
           </div>
-          <button
+          <MotionButton
             type="button"
+            aria-expanded={splitConfigOpen}
             onClick={() => setSplitConfigOpen((v) => !v)}
-            className="editorial-border px-2.5 py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1"
+            className="editorial-border min-h-[44px] md:min-h-0 px-3 md:px-2.5 py-2 md:py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1 shrink-0"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
             {splitConfigOpen ? 'Hide' : 'Equipment & Split'}
-          </button>
+          </MotionButton>
         </div>
 
         <div
@@ -846,7 +858,7 @@ export default function WorkoutPage() {
           })()}
         </div>
 
-        {splitConfigOpen && (
+        <ExpandableSection open={splitConfigOpen}>
           <div className="pt-2 border-t border-light-border-ink/15 dark:border-dark-border-ink/25 flex flex-col gap-3">
             <div className="flex flex-wrap gap-1.5">
               {ALL_EQUIPMENT_OPTIONS.map((eq) => {
@@ -860,7 +872,7 @@ export default function WorkoutPage() {
                         prev.includes(eq.id) ? prev.filter((x) => x !== eq.id) : [...prev, eq.id]
                       )
                     }
-                    className={`border px-2 py-1 rounded-sm font-mono text-label-sm uppercase ${
+                    className={`border min-h-[44px] md:min-h-0 px-2.5 py-1 rounded-sm font-mono text-label-sm uppercase ${
                       active
                         ? 'border-light-primary bg-light-primary text-light-on-primary dark:border-dark-primary dark:bg-dark-primary dark:text-dark-on-primary'
                         : 'border-light-border-ink/25 dark:border-dark-border-ink/40 bg-light-subtle dark:bg-dark-subtle'
@@ -884,21 +896,22 @@ export default function WorkoutPage() {
               />
             </label>
             <div className="flex justify-end">
-              <button
+              <MotionButton
                 type="button"
+                magnetic
                 onClick={() =>
                   void updatePreferences({
                     available_equipment: equipmentDraft,
                     reference_workout_split: referenceSplitDraft.trim(),
                   })
                 }
-                className="tactile-keycap px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase"
+                className="tactile-keycap min-h-[44px] md:min-h-0 px-3.5 py-2 md:py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center"
               >
                 Save &amp; Regenerate Split
-              </button>
+              </MotionButton>
             </div>
           </div>
-        )}
+        </ExpandableSection>
       </section>
 
       {/* Distinct Checkable Warm-Up, Mobility & Potentiation Ramp-Up Section */}
@@ -1108,7 +1121,7 @@ export default function WorkoutPage() {
                             setEditingIncExId(ex.id);
                             setCustomIncInput(String(kgToDisplayWeight(incrementKg, prefs.weight_unit)));
                           }}
-                          className="editorial-border px-2 py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm tabular-nums"
+                          className="editorial-border min-h-[44px] md:min-h-0 px-2.5 md:px-2 py-1.5 md:py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm tabular-nums"
                           title="Tap to customize overload increment for this exercise"
                         >
                           +{kgToDisplayWeight(incrementKg, prefs.weight_unit)} {prefs.weight_unit} step
@@ -1122,10 +1135,11 @@ export default function WorkoutPage() {
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
+                    aria-expanded={plateCalcOpen}
                     onClick={() =>
                       setPlateCalcOpenByEx((prev) => ({ ...prev, [ex.id]: !prev[ex.id] }))
                     }
-                    className={`border px-2 py-1 rounded-sm font-mono text-label-sm uppercase inline-flex items-center gap-1 ${
+                    className={`border min-h-[44px] md:min-h-0 px-2.5 md:px-2 py-1.5 md:py-1 rounded-sm font-mono text-label-sm uppercase inline-flex items-center gap-1 ${
                       plateCalcOpen
                         ? 'border-light-primary dark:border-dark-primary bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
                         : 'border-light-border-ink/30 dark:border-dark-border-ink/40 bg-light-subtle dark:bg-dark-subtle'
@@ -1136,8 +1150,9 @@ export default function WorkoutPage() {
                   </button>
                   <button
                     type="button"
+                    aria-expanded={swapOpen}
                     onClick={() => setSwapOpenExId(swapOpen ? null : ex.id)}
-                    className={`border px-2 py-1 rounded-sm font-mono text-label-sm uppercase inline-flex items-center gap-1 ${
+                    className={`border min-h-[44px] md:min-h-0 px-2.5 md:px-2 py-1.5 md:py-1 rounded-sm font-mono text-label-sm uppercase inline-flex items-center gap-1 ${
                       swapOpen
                         ? 'border-light-primary dark:border-dark-primary bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
                         : 'border-light-border-ink/30 dark:border-dark-border-ink/40 bg-light-subtle dark:bg-dark-subtle'
@@ -1149,7 +1164,7 @@ export default function WorkoutPage() {
                 </div>
 
                 {/* Inline Plate Calculator Row */}
-                {plateCalcOpen && (
+                <ExpandableSection open={plateCalcOpen}>
                   <div className="border-t border-light-border-ink/15 dark:border-dark-border-ink/25 pt-2.5 flex flex-col gap-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-label-sm">
                       <span className="uppercase text-light-muted dark:text-dark-muted">
@@ -1189,23 +1204,24 @@ export default function WorkoutPage() {
                       </p>
                     )}
                   </div>
-                )}
+                </ExpandableSection>
 
                 {/* 1-Tap Equipment Swap Popover / Drawer */}
-                {swapOpen && (
+                <ExpandableSection open={swapOpen}>
                   <div className="editorial-border rounded-sm bg-light-canvas dark:bg-dark-canvas p-2.5 flex flex-col gap-2">
                     <div className="flex items-center justify-between">
                       <span className="font-mono text-label-sm uppercase text-light-primary dark:text-dark-primary">
                         1-TAP BUSY-GYM SWAP
                       </span>
-                      <button
+                      <MotionButton
                         type="button"
                         onClick={() => setSwapOpenExId(null)}
+                        tooltip="Close swap options"
                         aria-label="Close swap options"
-                        className="text-light-muted hover:text-light-on-surface"
+                        className="text-light-muted hover:text-light-on-surface min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 flex items-center justify-center rounded-sm"
                       >
                         <X className="w-4 h-4" />
-                      </button>
+                      </MotionButton>
                     </div>
                     <div className="divide-y divide-light-border-ink/15 dark:divide-dark-border-ink/25">
                       {swapOptions.map((opt) => (
@@ -1216,7 +1232,7 @@ export default function WorkoutPage() {
                             await swapWorkoutExercise(ex.id, opt.name);
                             setSwapOpenExId(null);
                           }}
-                          className="w-full py-2 px-1 text-left flex items-center justify-between gap-2 hover:bg-light-subtle/50 dark:hover:bg-dark-subtle/50 rounded-sm"
+                          className="w-full min-h-[44px] md:min-h-0 py-2 px-1 text-left flex items-center justify-between gap-2 hover:bg-light-subtle/50 dark:hover:bg-dark-subtle/50 rounded-sm"
                         >
                           <div className="min-w-0">
                             <span className="font-label text-label-lg block truncate">
@@ -1233,7 +1249,7 @@ export default function WorkoutPage() {
                       ))}
                     </div>
                   </div>
-                )}
+                </ExpandableSection>
 
                 {/* Set-by-Set Table (Zero horizontal overflow on 390px) */}
                 <div className="pt-2 border-t border-light-border-ink/15 dark:border-dark-border-ink/25">
@@ -1283,7 +1299,7 @@ export default function WorkoutPage() {
                                 );
                               }}
                               aria-label="Decrease set weight"
-                              className="border border-light-border-ink/30 dark:border-dark-border-ink/40 w-6 h-7 shrink-0 rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 font-mono text-label-sm"
+                              className="border border-light-border-ink/30 dark:border-dark-border-ink/40 w-8 md:w-6 h-11 md:h-7 shrink-0 rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 font-mono text-label-sm"
                             >
                               -
                             </button>
@@ -1334,7 +1350,7 @@ export default function WorkoutPage() {
                                 flushPendingSetSync(weightCellKey, false);
                               }}
                               aria-label={`Set ${sIdx + 1} weight`}
-                              className="border border-light-border-ink/30 dark:border-dark-border-ink/40 w-full min-w-0 h-7 text-center rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-mono text-label-sm sm:text-mono-md tabular-nums px-0.5 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                              className="border border-light-border-ink/30 dark:border-dark-border-ink/40 w-full min-w-[32px] h-11 md:h-7 text-center rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-mono text-label-sm sm:text-mono-md tabular-nums px-0.5 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                             />
                             <button
                               type="button"
@@ -1349,7 +1365,7 @@ export default function WorkoutPage() {
                                 );
                               }}
                               aria-label="Increase set weight"
-                              className="border border-light-border-ink/30 dark:border-dark-border-ink/40 w-6 h-7 shrink-0 rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 font-mono text-label-sm"
+                              className="border border-light-border-ink/30 dark:border-dark-border-ink/40 w-8 md:w-6 h-11 md:h-7 shrink-0 rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 font-mono text-label-sm"
                             >
                               +
                             </button>
@@ -1379,7 +1395,7 @@ export default function WorkoutPage() {
                               }}
                               onBlur={() => flushPendingSetSync(weightCellKey, false)}
                               aria-label={`Set ${sIdx + 1} reps`}
-                              className="border border-light-border-ink/30 dark:border-dark-border-ink/40 w-11 h-7 text-center rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-mono text-label-sm sm:text-mono-md tabular-nums p-0"
+                              className="border border-light-border-ink/30 dark:border-dark-border-ink/40 w-10 sm:w-11 h-11 md:h-7 text-center rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-mono text-label-sm sm:text-mono-md tabular-nums p-0"
                             />
                           </div>
 
@@ -1391,7 +1407,7 @@ export default function WorkoutPage() {
                               }
                               onBlur={() => flushPendingSetSync(weightCellKey, false)}
                               aria-label={`Set ${sIdx + 1} RPE`}
-                              className="border border-light-border-ink/30 dark:border-dark-border-ink/40 w-11 h-7 text-center rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-mono text-label-sm tabular-nums px-0.5"
+                              className="border border-light-border-ink/30 dark:border-dark-border-ink/40 w-10 sm:w-11 h-11 md:h-7 text-center rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-mono text-label-sm tabular-nums px-0.5"
                             >
                               {RPE_OPTIONS.map((rpeVal) => (
                                 <option key={rpeVal} value={rpeVal}>
@@ -1436,7 +1452,7 @@ export default function WorkoutPage() {
                               }}
                               aria-label={`Mark Set ${sIdx + 1} done`}
                               aria-pressed={setItem.done}
-                              className={`editorial-border w-8 h-7 rounded-sm flex items-center justify-center ${
+                              className={`editorial-border w-11 md:w-8 h-11 md:h-7 rounded-sm flex items-center justify-center ${
                                 setItem.done
                                   ? 'bg-light-success text-light-on-success dark:bg-dark-success dark:text-dark-on-success'
                                   : 'bg-light-surface dark:bg-dark-surface text-light-muted'
@@ -1477,8 +1493,9 @@ export default function WorkoutPage() {
                       </span>
                     </div>
                     {!acceptedTarget ? (
-                      <button
+                      <MotionButton
                         type="button"
+                        outerClassName="shrink-0"
                         onClick={async () => {
                           await updateExerciseConfig(ex.id, {
                             current_working_weight_kg: progression.suggestedWeightKg,
@@ -1494,7 +1511,7 @@ export default function WorkoutPage() {
                         className="tactile-keycap shrink-0 px-3 py-1.5 rounded-sm bg-light-surface text-light-on-surface dark:bg-dark-surface dark:text-dark-on-surface font-mono text-label-sm uppercase"
                       >
                         Accept New Target
-                      </button>
+                      </MotionButton>
                     ) : (
                       <span className="editorial-border px-2 py-1 rounded-sm bg-light-surface text-light-on-surface font-mono text-label-sm uppercase inline-flex items-center gap-1">
                         <Award className="w-3.5 h-3.5" /> PR
@@ -1561,11 +1578,13 @@ export default function WorkoutPage() {
       )}
 
       {/* Finish Session CTA */}
-      <button
+      <MotionButton
         type="button"
+        magnetic
+        outerClassName="w-full"
         disabled={finishingSession || !activeDay}
         onClick={handleFinishSession}
-        className={`tactile-keycap w-full py-3 rounded font-headline text-headline-md-mobile uppercase tracking-wider disabled:opacity-60 ${
+        className={`tactile-keycap w-full min-h-[44px] py-3 rounded font-headline text-headline-md-mobile uppercase tracking-wider inline-flex items-center justify-center disabled:opacity-60 ${
           sessionLoggedMsg || isSessionFinishedToday
             ? 'bg-light-success text-light-on-success dark:bg-dark-success dark:text-dark-on-success'
             : 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
@@ -1577,7 +1596,7 @@ export default function WorkoutPage() {
             (isSessionFinishedToday
               ? 'SESSION LOGGED • +25 XP AWARDED'
               : 'FINISH SESSION (+25 XP)')}
-      </button>
+      </MotionButton>
     </AppShell>
   );
 }

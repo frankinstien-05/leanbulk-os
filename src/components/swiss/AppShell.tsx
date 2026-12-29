@@ -23,6 +23,10 @@ import { isPushSupported, subscribeWebPush } from '@/lib/push-client';
 import { unlockAudioContext } from '@/lib/sound-haptics';
 import { resolveEffectiveThemeMode } from '@/lib/theme-tokens';
 import { ErrorScreen } from '@/components/swiss/ErrorScreen';
+import { MotionButton, MotionLinkButton } from '@/components/motion/MotionButton';
+import { MorphIcon } from '@/components/motion/MorphIcon';
+import { PageTransition } from '@/components/motion/PageTransition';
+import { UndoToast } from '@/components/motion/UndoToast';
 import { OfflineSyncPill } from '@/components/swiss/OfflineSyncPill';
 
 function CoachQueryOpener({ onOpen }: { onOpen: () => void }) {
@@ -278,7 +282,7 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
           </nav>
         </div>
 
-        <button
+        <MotionButton
           type="button"
           onClick={openLevelUpPreview}
           className="editorial-border rounded-sm bg-light-subtle dark:bg-dark-subtle p-3 flex flex-col gap-1 text-left hover:bg-light-canvas dark:hover:bg-dark-canvas"
@@ -292,12 +296,12 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
           <span className="font-mono text-label-sm tabular-nums text-light-muted dark:text-dark-muted">
             {totalCumulativeXp} XP • {snapshot.streakDays}D STREAK
           </span>
-        </button>
+        </MotionButton>
       </aside>
 
       {/* Center Workspace */}
-      <div className="flex-1 min-w-0 flex flex-col pb-24 md:pb-8">
-        <header className="sticky top-0 z-20 bg-light-canvas dark:bg-dark-canvas border-b border-light-border-ink dark:border-dark-border-ink px-4 md:px-6 py-3 flex items-center justify-between gap-2 sm:gap-3">
+      <div className="flex-1 min-w-0 flex flex-col pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] md:pb-8">
+        <header className="sticky top-0 z-20 bg-light-canvas dark:bg-dark-canvas border-b border-light-border-ink dark:border-dark-border-ink px-3 sm:px-4 md:px-6 py-2.5 sm:py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3">
           <div className="flex flex-col min-w-0">
             <div className="flex items-center gap-2">
               <span className="md:hidden editorial-border px-1.5 py-0.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase shrink-0">
@@ -314,52 +318,64 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
             </h1>
           </div>
 
-          <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+          <div className="flex items-center justify-between sm:justify-end gap-1.5 sm:gap-2 shrink-0">
             <OfflineSyncPill
               providerQueueCount={offlineQueueCount}
               providerIsOnline={isOnline}
               onFlushed={() => void retryBootstrap()}
             />
 
-            <button
-              type="button"
-              onClick={() => setCoachOpen(true)}
-              aria-label="Open AI Performance Coach"
-              className="lg:hidden tactile-keycap h-8 sm:h-9 px-2 sm:px-2.5 rounded bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center gap-1"
-            >
-              <Mic className="w-3.5 h-3.5" />
-              <span>COACH</span>
-            </button>
+            <div className="flex items-center gap-1.5 sm:gap-2">
+              <MotionButton
+                type="button"
+                magnetic
+                outerClassName="lg:hidden"
+                onClick={() => setCoachOpen(true)}
+                aria-label="Open AI Performance Coach"
+                tooltip="AI Coach"
+                className="tactile-keycap min-h-[44px] md:min-h-0 h-11 md:h-9 px-2.5 rounded bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center gap-1"
+              >
+                <Mic className="w-3.5 h-3.5" />
+                <span>COACH</span>
+              </MotionButton>
 
-            <button
-              type="button"
-              onClick={() =>
-                void updatePreferences({ theme_mode: isDark ? 'light' : 'dark' })
-              }
-              aria-label="Toggle Light/Dark theme"
-              className="tactile-keycap w-8 h-8 sm:w-9 sm:h-9 rounded bg-light-surface dark:bg-dark-surface flex items-center justify-center"
-            >
-              {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
+              <MotionButton
+                type="button"
+                onClick={() =>
+                  void updatePreferences({ theme_mode: isDark ? 'light' : 'dark' })
+                }
+                aria-label="Toggle Light/Dark theme"
+                tooltip={isDark ? 'Light Theme' : 'Dark Theme'}
+                className="tactile-keycap min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 w-11 h-11 md:w-9 md:h-9 rounded bg-light-surface dark:bg-dark-surface flex items-center justify-center"
+              >
+                <MorphIcon
+                  active={isDark}
+                  inactiveIcon={<Moon className="w-4 h-4" />}
+                  activeIcon={<Sun className="w-4 h-4" />}
+                />
+              </MotionButton>
 
-            <Link
-              href="/settings#notifications"
-              aria-label={`${activeRemindersCount} active reminders`}
-              className="tactile-keycap relative w-8 h-8 sm:w-9 sm:h-9 rounded bg-light-surface dark:bg-dark-surface flex items-center justify-center"
-            >
-              <Bell className="w-4 h-4" />
-              <span className="editorial-border absolute -top-1.5 -right-1.5 px-1 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm tabular-nums leading-none py-0.5">
-                {activeRemindersCount}
-              </span>
-            </Link>
+              <MotionLinkButton
+                href="/settings#notifications"
+                aria-label={`${activeRemindersCount} active reminders`}
+                tooltip="Notifications"
+                className="tactile-keycap relative min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 w-11 h-11 md:w-9 md:h-9 rounded bg-light-surface dark:bg-dark-surface flex items-center justify-center"
+              >
+                <Bell className="w-4 h-4" />
+                <span className="editorial-border absolute -top-1 -right-1 md:-top-1.5 md:-right-1.5 px-1 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm tabular-nums leading-none py-0.5">
+                  {activeRemindersCount}
+                </span>
+              </MotionLinkButton>
 
-            <Link
-              href="/settings"
-              aria-label="Open Settings"
-              className="md:hidden tactile-keycap w-8 h-8 sm:w-9 sm:h-9 rounded bg-light-surface dark:bg-dark-surface flex items-center justify-center"
-            >
-              <Settings className="w-4 h-4" />
-            </Link>
+              <MotionLinkButton
+                href="/settings"
+                aria-label="Open Settings"
+                tooltip="Settings"
+                className="md:hidden tactile-keycap min-w-[44px] min-h-[44px] w-11 h-11 rounded bg-light-surface dark:bg-dark-surface flex items-center justify-center"
+              >
+                <Settings className="w-4 h-4" />
+              </MotionLinkButton>
+            </div>
           </div>
         </header>
 
@@ -442,38 +458,41 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
               {lastAutoRegenNotice.applied && lastAutoRegenNotice.auditId && (
-                <button
+                <MotionButton
                   type="button"
                   onClick={() => void undoCoachAudit(lastAutoRegenNotice.auditId!)}
                   className="tactile-keycap px-2.5 py-1 rounded-sm bg-light-surface dark:bg-dark-surface font-mono text-label-sm uppercase inline-flex items-center gap-1"
                 >
                   <RotateCcw className="w-3 h-3" /> Undo
-                </button>
+                </MotionButton>
               )}
-              <button
+              <MotionButton
                 type="button"
                 onClick={dismissAutoRegenNotice}
                 aria-label="Dismiss auto-regeneration summary"
                 className="p-1 text-light-muted hover:text-light-on-surface dark:hover:text-dark-on-surface"
               >
                 <X className="w-3.5 h-3.5" />
-              </button>
+              </MotionButton>
             </div>
           </div>
         )}
 
-        <main className="flex-1 px-4 md:px-6 pt-4 md:pt-6 flex flex-col gap-5 md:gap-6 max-w-5xl w-full mx-auto">
-          {children}
+        <main className="flex-1 px-3 sm:px-4 md:px-6 pt-4 md:pt-6 flex flex-col gap-5 md:gap-6 max-w-5xl w-full mx-auto min-w-0">
+          <PageTransition>{children}</PageTransition>
         </main>
       </div>
 
       {/* Right AI Performance Coach Drawer */}
       <CoachDrawer />
 
+      {/* Delete Undo & Validation Notice Stack */}
+      <UndoToast />
+
       {/* Mobile Fixed 5-Tab Bottom Bar (<768px) */}
       <nav
         aria-label="Primary Navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-light-surface dark:bg-dark-surface border-t border-light-border-ink dark:border-dark-border-ink grid grid-cols-5"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-light-surface dark:bg-dark-surface border-t border-light-border-ink dark:border-dark-border-ink grid grid-cols-5 pb-[env(safe-area-inset-bottom,0px)]"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
@@ -483,7 +502,7 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
               key={item.href}
               href={item.href}
               aria-current={active ? 'page' : undefined}
-              className={`flex flex-col items-center justify-center py-2 gap-0.5 ${
+              className={`min-h-[52px] flex flex-col items-center justify-center py-2 gap-0.5 ${
                 active
                   ? 'border-t-2 border-light-primary dark:border-dark-primary text-light-primary dark:text-dark-primary'
                   : 'text-light-muted dark:text-dark-muted'
@@ -501,14 +520,14 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
         <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
           <div className="max-w-md w-full flex flex-col gap-2">
             <div className="flex justify-end">
-              <button
+              <MotionButton
                 type="button"
                 onClick={() => setFoodModalOpen(false)}
                 aria-label="Close Extra Food Modal"
                 className="tactile-keycap w-9 h-9 rounded-sm bg-light-surface dark:bg-dark-surface flex items-center justify-center"
               >
                 <X className="w-4 h-4" />
-              </button>
+              </MotionButton>
             </div>
             <ExtraFoodLogger compact />
           </div>

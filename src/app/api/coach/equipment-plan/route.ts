@@ -13,7 +13,7 @@ import {
   applyCoachServerMutation,
   buildProposedActionFromToolCall,
 } from '@/lib/gemini/tools';
-import { getAuthenticatedUser } from '@/lib/supabase/server';
+import { getAuthenticatedUser, isSupabaseConfigured } from '@/lib/supabase/server';
 
 const MAX_IMAGE_BYTES = 512 * 1024;
 const MAX_PHOTOS = 4;
@@ -45,10 +45,12 @@ function detectAllowedImageMime(
 
 export async function POST(req: Request) {
   try {
-    const [form, auth] = await Promise.all([
-      req.formData().catch(() => null),
-      getAuthenticatedUser().catch(() => null),
-    ]);
+    const auth = await getAuthenticatedUser().catch(() => null);
+    if (!auth && isSupabaseConfigured()) {
+      return NextResponse.json({ ok: false, error: 'Unauthenticated' }, { status: 401 });
+    }
+
+    const form = await req.formData().catch(() => null);
 
     if (!form) {
       return NextResponse.json(

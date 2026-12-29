@@ -114,7 +114,7 @@ flowchart LR
 
 The AI Coach runs a lightweight rule-based trigger check on dashboard load (zero LLM tokens until the user clicks a chip or opens the Coach):
 
-1. **Budget Shortfall Optimizer:** Triggered if user mentions tight cash or `buffer_remaining < 200`. Coach ranks current items by *grams of protein per ₹10* (Soya chunks > Peanuts > Eggs > Milk > Chicken) and proposes an exact swap (e.g., reducing chicken from `2.5 kg` to `1.5 kg` and increasing soya chunks + eggs to save `₹260–₹400` while maintaining `>=125g` protein).
+1. **Budget Shortfall Optimizer:** Triggered if user mentions tight cash/shortfall or `buffer_remaining < 200`. Coach ranks current items by *grams of protein per ₹10* (Soya chunks > Peanuts > Eggs > Milk > Chicken) and proposes an exact `update_budget_plan` swap (enforced server-side via `buildDeterministicBudgetOptimizationArgs` in `coach/chat/route.ts` when Gemini omits a structured tool call) while maintaining `>=125g` protein.
 2. **3-Week Weight Stall Auto-Adjustment:** Triggered when `weekly_milestones` flags `Stalled 3 wks (<= 0.1 kg)`. Proposes `adjust_nutrition_targets(+300 kcal)` using budget-friendly calorie-dense additions (e.g., +30g peanuts + 1 banana + extra rice).
 3. **Excess Gain Trim:** Triggered when weekly gain `> 0.5 kg`. Proposes trimming `150–200 kcal` to protect the lean sleeper-build ratio.
 4. **12-Week Creatine Readiness:** Triggered once `active_weeks >= 12` and habit consistency `>= 80%`. Proposes `manage_gear_or_supplement(promote_to_must: "Creatine Monohydrate 5g/day")` and updates budget buffer impact.

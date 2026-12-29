@@ -22,6 +22,9 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { MotionButton } from '@/components/motion/MotionButton';
+import { MorphIcon } from '@/components/motion/MorphIcon';
+import { SlidingTabButton, SlidingTabList } from '@/components/motion/SlidingTabs';
 import type { EquipmentPlanResult } from '@/lib/gemini/equipment-vision';
 import {
   clampVoiceRate,
@@ -781,37 +784,38 @@ export function CoachDrawer() {
                 <Dumbbell className="w-3 h-3" />
                 Equip Plan
               </button>
-              <div
-                role="tablist"
+              <SlidingTabList
+                id="coach-autonomy-tabs"
+                aria-label="Coach autonomy mode"
                 className="inline-flex rounded-sm border border-light-border-ink/20 dark:border-dark-border-ink/35 bg-light-subtle/60 dark:bg-dark-subtle/60 p-0.5 gap-0.5"
               >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={autonomy === 'confirm_first'}
+                <SlidingTabButton
+                  active={autonomy === 'confirm_first'}
+                  layoutId="coach-autonomy-tab"
+                  highlightClassName="bg-light-on-canvas dark:bg-dark-on-canvas"
                   onClick={() => void updatePreferences({ ai_autonomy_mode: 'confirm_first' })}
                   className={`px-2 py-0.5 rounded-sm font-mono text-label-sm uppercase ${
                     autonomy === 'confirm_first'
-                      ? 'bg-light-on-canvas text-light-canvas dark:bg-dark-on-canvas dark:text-dark-canvas'
+                      ? 'text-light-canvas dark:text-dark-canvas'
                       : 'text-light-muted dark:text-dark-muted'
                   }`}
                 >
                   Confirm-First
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={autonomy === 'autopilot'}
+                </SlidingTabButton>
+                <SlidingTabButton
+                  active={autonomy === 'autopilot'}
+                  layoutId="coach-autonomy-tab"
+                  highlightClassName="bg-light-on-canvas dark:bg-dark-on-canvas"
                   onClick={() => void updatePreferences({ ai_autonomy_mode: 'autopilot' })}
                   className={`px-2 py-0.5 rounded-sm font-mono text-label-sm uppercase ${
                     autonomy === 'autopilot'
-                      ? 'bg-light-on-canvas text-light-canvas dark:bg-dark-on-canvas dark:text-dark-canvas'
+                      ? 'text-light-canvas dark:text-dark-canvas'
                       : 'text-light-muted dark:text-dark-muted'
                   }`}
                 >
                   Autopilot
-                </button>
-              </div>
+                </SlidingTabButton>
+              </SlidingTabList>
             </div>
           </div>
 
@@ -920,7 +924,7 @@ export function CoachDrawer() {
               className="hidden"
               aria-label="Upload gym equipment photos"
             />
-            <button
+            <MotionButton
               type="button"
               disabled={equipScanning}
               onClick={() => equipInputRef.current?.click()}
@@ -930,7 +934,7 @@ export function CoachDrawer() {
               {equipScanning
                 ? 'Analyzing Equipment & Building Split...'
                 : 'Capture / Upload Equipment Photos (1–4)'}
-            </button>
+            </MotionButton>
             {equipPhotoMeta.length > 0 && (
               <div className="flex flex-wrap gap-1">
                 {equipPhotoMeta.map((p, idx) => (
@@ -1016,15 +1020,17 @@ export function CoachDrawer() {
 
               {equipScan.proposedAction ? (
                 <div className="flex items-center gap-2 pt-0.5">
-                  <button
+                  <MotionButton
                     type="button"
+                    magnetic
+                    outerClassName="flex-1 w-full"
                     onClick={() => void handleConfirmEquipmentScan()}
-                    className="tactile-keycap flex-1 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center gap-1"
+                    className="tactile-keycap w-full py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center gap-1"
                   >
                     <Check className="w-3.5 h-3.5" />
                     Apply Split
-                  </button>
-                  <button
+                  </MotionButton>
+                  <MotionButton
                     type="button"
                     onClick={() =>
                       setEquipScan((prev) => (prev ? { ...prev, dismissed: true } : null))
@@ -1032,7 +1038,7 @@ export function CoachDrawer() {
                     className="px-3 py-1.5 rounded-sm border border-light-border-ink/25 dark:border-dark-border-ink/40 bg-light-surface dark:bg-dark-surface font-mono text-label-sm uppercase"
                   >
                     Dismiss
-                  </button>
+                  </MotionButton>
                 </div>
               ) : (
                 latestEquipmentAudit &&
@@ -1041,14 +1047,14 @@ export function CoachDrawer() {
                     <span className="font-mono text-[11px] uppercase text-light-success dark:text-dark-success">
                       SPLIT ACTIVE IN WORKOUT TAB
                     </span>
-                    <button
+                    <MotionButton
                       type="button"
                       onClick={() => void undoCoachAudit(latestEquipmentAudit.id)}
                       className="tactile-keycap px-2.5 py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1"
                     >
                       <RotateCcw className="w-3 h-3" />
                       Undo
-                    </button>
+                    </MotionButton>
                   </div>
                 )
               )}
@@ -1176,21 +1182,23 @@ export function CoachDrawer() {
                     </div>
                   )}
                   <div className="flex items-center gap-2 pt-0.5">
-                    <button
+                    <MotionButton
                       type="button"
+                      magnetic
+                      outerClassName="flex-1 w-full"
                       onClick={() => void confirmCoachAction(msg.id, action)}
-                      className="tactile-keycap flex-1 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center gap-1"
+                      className="tactile-keycap w-full py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center gap-1"
                     >
                       <Check className="w-3.5 h-3.5" />
                       Confirm Change
-                    </button>
-                    <button
+                    </MotionButton>
+                    <MotionButton
                       type="button"
                       onClick={() => dismissCoachAction(msg.id, action.proposal_id)}
                       className="px-3 py-1.5 rounded-sm border border-light-border-ink/25 dark:border-dark-border-ink/40 bg-light-surface dark:bg-dark-surface font-mono text-label-sm uppercase"
                     >
                       Dismiss
-                    </button>
+                    </MotionButton>
                   </div>
                 </article>
               ))}
@@ -1211,14 +1219,14 @@ export function CoachDrawer() {
                       <span className="font-body text-body-md truncate">{entry.summary}</span>
                     </div>
                     {!entry.reverted_at && (
-                      <button
+                      <MotionButton
                         type="button"
                         onClick={() => void undoCoachAudit(entry.id)}
                         className="tactile-keycap shrink-0 px-2.5 py-1 rounded-sm bg-light-surface dark:bg-dark-surface font-mono text-label-sm uppercase inline-flex items-center gap-1"
                       >
                         <RotateCcw className="w-3 h-3" />
                         Undo
-                      </button>
+                      </MotionButton>
                     )}
                   </div>
                 );
@@ -1237,8 +1245,9 @@ export function CoachDrawer() {
                     </p>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    <button
+                    <MotionButton
                       type="button"
+                      magnetic
                       disabled={coachBusy}
                       onClick={() =>
                         void retryCoachPrompt({
@@ -1250,7 +1259,7 @@ export function CoachDrawer() {
                     >
                       <RotateCcw className="w-3 h-3" />
                       Retry
-                    </button>
+                    </MotionButton>
                     <button
                       type="button"
                       disabled={coachBusy}
@@ -1397,48 +1406,56 @@ export function CoachDrawer() {
 
       {chatAttachMenuOpen && (
         <div className="pt-2 flex items-center gap-1.5">
-          <button
+          <MotionButton
             type="button"
             onClick={() => chatCameraInputRef.current?.click()}
             className="tactile-keycap flex-1 py-1.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center justify-center gap-1"
           >
             <Camera className="w-3.5 h-3.5" /> Camera
-          </button>
-          <button
+          </MotionButton>
+          <MotionButton
             type="button"
             onClick={() => chatGalleryInputRef.current?.click()}
             className="tactile-keycap flex-1 py-1.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center justify-center gap-1"
           >
             <ImagePlus className="w-3.5 h-3.5" /> Gallery (Multi)
-          </button>
+          </MotionButton>
         </div>
       )}
 
       {/* Live Hold-to-Talk Voice Waveform & Input Bar */}
       <form
         onSubmit={handleSubmit}
-        className="flex items-center gap-1.5 pt-2.5 border-t border-light-border-ink/20 dark:border-dark-border-ink/40"
+        className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 pt-2.5 border-t border-light-border-ink/20 dark:border-dark-border-ink/40"
       >
-        <button
+        <MotionButton
           type="button"
+          magnetic
+          outerClassName="shrink-0"
           onPointerDown={handleMicPointerDown}
           onPointerUp={handleMicPointerUp}
           onPointerLeave={handleMicPointerLeave}
           onPointerCancel={handleMicPointerLeave}
           onClick={handleMicClick}
+          tooltip={listening ? 'Stop voice' : 'Hold to Talk'}
+          tooltipPlacement="top"
           aria-label={listening ? 'Release or tap to send voice' : 'Hold to Talk or tap mic'}
-          title="Hold to Talk (release to send) or tap for hands-free"
-          className={`tactile-keycap w-10 h-10 rounded-sm flex items-center justify-center shrink-0 select-none touch-none ${
+          className={`tactile-keycap w-11 h-11 md:w-10 md:h-10 rounded-sm flex items-center justify-center select-none touch-none ${
             listening
               ? 'bg-light-success text-light-on-success dark:bg-dark-success dark:text-dark-on-success ring-2 ring-light-success/40'
               : 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
           }`}
         >
-          {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-        </button>
+          <MorphIcon
+            active={listening}
+            inactiveIcon={<Mic className="w-4 h-4" />}
+            activeIcon={<MicOff className="w-4 h-4" />}
+            className="w-4 h-4"
+          />
+        </MotionButton>
 
         {listening ? (
-          <div className="flex-1 min-w-0 h-10 rounded-sm border border-light-success/50 dark:border-dark-success/50 bg-light-subtle/80 dark:bg-dark-subtle/80 px-2.5 flex items-center justify-between gap-2">
+          <div className="flex-1 min-w-[140px] h-11 md:h-10 rounded-sm border border-light-success/50 dark:border-dark-success/50 bg-light-subtle/80 dark:bg-dark-subtle/80 px-2.5 flex items-center justify-between gap-2">
             <span className="font-mono text-[11px] text-light-on-canvas dark:text-dark-on-canvas truncate">
               {interimTranscript || 'LISTENING — RELEASE TO SEND...'}
             </span>
@@ -1460,57 +1477,63 @@ export function CoachDrawer() {
             value={input}
             maxLength={4000}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask Coach, hold mic, or scan gear..."
-            className="flex-1 min-w-0 h-10 px-2.5 rounded-sm border border-light-border-ink/25 dark:border-dark-border-ink/40 bg-light-subtle/60 dark:bg-dark-subtle/60 font-body text-body-md focus:outline-none focus:ring-2 focus:ring-light-primary dark:focus:ring-dark-primary"
+            placeholder="Ask Coach..."
+            className="flex-1 min-w-[140px] h-11 md:h-10 px-2.5 rounded-sm border border-light-border-ink/25 dark:border-dark-border-ink/40 bg-light-subtle/60 dark:bg-dark-subtle/60 font-body text-body-md focus:outline-none focus:ring-2 focus:ring-light-primary dark:focus:ring-dark-primary"
           />
         )}
 
-        <button
+        <MotionButton
           type="button"
           onClick={() => setChatAttachMenuOpen((v) => !v)}
           disabled={chatImages.length >= 4 || coachBusy}
+          tooltip="Attach photo"
+          tooltipPlacement="top"
           aria-label="Attach photo to chat"
-          title="Attach meal, physique, workout, or idea photo(s)"
-          className={`w-10 h-10 rounded-sm border flex items-center justify-center shrink-0 disabled:opacity-40 ${
+          className={`w-11 h-11 md:w-10 md:h-10 rounded-sm border flex items-center justify-center shrink-0 disabled:opacity-40 ${
             chatImages.length > 0 || chatAttachMenuOpen
               ? 'border-light-primary bg-light-primary/15 text-light-primary dark:border-dark-primary dark:text-dark-primary'
               : 'border-light-border-ink/25 dark:border-dark-border-ink/40 bg-light-subtle/60 dark:bg-dark-subtle/60'
           }`}
         >
           <ImagePlus className="w-4 h-4" />
-        </button>
+        </MotionButton>
 
-        <button
+        <MotionButton
           type="submit"
           disabled={(!input.trim() && chatImages.length === 0) || coachBusy}
+          tooltip="Send message"
+          tooltipPlacement="top"
           aria-label="Send message to AI Coach"
-          className="w-10 h-10 rounded-sm border border-light-border-ink/25 dark:border-dark-border-ink/40 bg-light-surface dark:bg-dark-surface flex items-center justify-center shrink-0 disabled:opacity-40"
+          className="w-11 h-11 md:w-10 md:h-10 rounded-sm border border-light-border-ink/25 dark:border-dark-border-ink/40 bg-light-surface dark:bg-dark-surface flex items-center justify-center shrink-0 disabled:opacity-40"
         >
           <Send className="w-4 h-4" />
-        </button>
+        </MotionButton>
 
-        <button
+        <MotionButton
           type="button"
           onClick={() => setEquipOpen((v) => !v)}
+          tooltip="Scan gym equipment"
+          tooltipPlacement="top"
           aria-label="Capture gym equipment"
-          title="Capture gym equipment photos for custom split"
-          className={`w-10 h-10 rounded-sm border flex items-center justify-center shrink-0 ${
+          className={`w-11 h-11 md:w-10 md:h-10 rounded-sm border flex items-center justify-center shrink-0 ${
             equipOpen
               ? 'border-light-primary bg-light-primary/15 text-light-primary dark:border-dark-primary dark:text-dark-primary'
               : 'border-light-border-ink/25 dark:border-dark-border-ink/40 bg-light-subtle/60 dark:bg-dark-subtle/60'
           }`}
         >
           <Dumbbell className="w-4 h-4" />
-        </button>
+        </MotionButton>
 
-        <button
+        <MotionButton
           type="button"
           onClick={() => setFoodModalOpen(true)}
+          tooltip="Snap food photo"
+          tooltipPlacement="top"
           aria-label="Snap food photo"
-          className="w-10 h-10 rounded-sm border border-light-border-ink/25 dark:border-dark-border-ink/40 bg-light-subtle/60 dark:bg-dark-subtle/60 flex items-center justify-center shrink-0"
+          className="w-11 h-11 md:w-10 md:h-10 rounded-sm border border-light-border-ink/25 dark:border-dark-border-ink/40 bg-light-subtle/60 dark:bg-dark-subtle/60 flex items-center justify-center shrink-0"
         >
           <Camera className="w-4 h-4" />
-        </button>
+        </MotionButton>
       </form>
     </div>
   );
@@ -1527,8 +1550,13 @@ export function CoachDrawer() {
 
       {/* Mobile & Tablet Bottom Sheet Drawer (<1024px when coachOpen=true) */}
       {coachOpen && (
-        <div className="lg:hidden fixed inset-0 z-40 flex flex-col justify-end bg-black/55">
-          <div className="editorial-card rounded-t bg-light-surface dark:bg-dark-surface p-4 max-h-[84vh] h-[78vh] flex flex-col max-w-lg w-full mx-auto">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="AI Performance Coach"
+          className="lg:hidden fixed inset-0 z-40 flex flex-col justify-end bg-black/55"
+        >
+          <div className="editorial-card rounded-t bg-light-surface dark:bg-dark-surface p-4 max-h-[86vh] h-[80vh] flex flex-col max-w-lg w-full mx-auto pb-[calc(1rem+env(safe-area-inset-bottom,0px))]">
             {drawerContent}
           </div>
         </div>

@@ -60,7 +60,6 @@ export async function GET(request: Request) {
       { data: extraFoodLogs },
       { data: recentExtraFoodLogs },
       { data: progressSnapshotsRaw },
-      partnerPulseRes,
       { data: budgetSettings },
       { data: budgetItems },
       { data: gearItems },
@@ -144,7 +143,7 @@ export async function GET(request: Request) {
         .select('id, user_id, block_time, title, description, estimated_kcal, estimated_protein_g, source_tag, sort_order, is_active')
         .eq('user_id', user.id)
         .eq('is_active', true)
-        .order('sort_order'),
+        .order('block_time', { ascending: true }),
       supabase
         .from('meal_block_completions')
         .select('block_id')
@@ -171,10 +170,6 @@ export async function GET(request: Request) {
         .order('snapshot_date', { ascending: false })
         .order('created_at', { ascending: false })
         .limit(24),
-      supabase.rpc('get_partner_pulse').then(
-        (res) => res,
-        () => ({ data: null, error: true })
-      ),
       supabase
         .from('budget_settings')
         .select('user_id, target_monthly_budget, hard_max_budget, gym_monthly_fee, gym_fee_cap')
@@ -249,10 +244,6 @@ export async function GET(request: Request) {
             typeof preferences.smart_adaptive_reminders === 'boolean'
               ? preferences.smart_adaptive_reminders
               : DEFAULT_PREFERENCES.smart_adaptive_reminders,
-          partner_nudge_enabled:
-            typeof preferences.partner_nudge_enabled === 'boolean'
-              ? preferences.partner_nudge_enabled
-              : DEFAULT_PREFERENCES.partner_nudge_enabled,
           user_id: user.id,
           encrypted_byok_gemini_key: undefined,
           has_byok_gemini_key: Boolean(preferences.encrypted_byok_gemini_key),
@@ -323,8 +314,6 @@ export async function GET(request: Request) {
       };
     });
 
-    const partnerPulse = !partnerPulseRes.error && partnerPulseRes.data ? partnerPulseRes.data : null;
-
     return NextResponse.json({
       ok: true,
       data: {
@@ -368,7 +357,6 @@ export async function GET(request: Request) {
         extraFoodLogs: extraFoodLogs ?? [],
         recentExtraFoodLogs: recentExtraFoodLogs ?? [],
         progressSnapshots,
-        partnerPulse,
         budgetSettings,
         budgetItems: budgetItems ?? [],
         gearItems: gearItems ?? [],

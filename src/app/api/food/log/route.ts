@@ -4,6 +4,8 @@ import { computeDailyCheckinScore } from '@/lib/scoring';
 import { getAuthenticatedUser } from '@/lib/supabase/server';
 
 const FoodLogSchema = z.object({
+  id: z.string().uuid().optional(),
+  logged_at: z.string().optional(),
   logDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   input_mode: z.enum(['text', 'image', 'voice', 'manual']),
   raw_query: z.string().max(400).optional(),
@@ -21,6 +23,17 @@ const FoodLogSchema = z.object({
       })
     )
     .min(1),
+});
+
+const MealBlockCreateSchema = z.object({
+  action: z.literal('add_meal_block'),
+  id: z.string().uuid().optional(),
+  block_time: z.string().regex(/^\d{2}:\d{2}(:\d{2})?$/),
+  title: z.string().min(1).max(120),
+  description: z.string().max(300),
+  estimated_kcal: z.number().int().min(0).max(5000),
+  estimated_protein_g: z.number().min(0).max(400),
+  sort_order: z.number().int().min(0).max(200).optional(),
 });
 
 async function recalculateNutritionHabits(
@@ -129,6 +142,40 @@ async function recalculateNutritionHabits(
 export async function POST(req: Request) {
   try {
     const body = await req.json();
+    if (body && body.action === 'add_meal_block') {
+      const parsedBlock = MealBlockCreateSchema.safeParse(body);
+      if (!parsedBlock.success) {
+        return NextResponse.json(
+          { ok: false, error: parsedBlock.error.issues[0]?.message ?? 'Invalid meal block payload' },
+          { status: 400 }
+        );
+      }
+      const auth = await getAuthenticatedUser();
+      if (!auth) {
+        return NextResponse.json({ ok: false, error: 'Unauthenticated' }, { status: 401 });
+      }
+      const { user, supabase } = auth;
+      const b = parsedBlock.data;
+      const normalizedTime = b.block_time.length === 5 ? `${b.block_time}:00` : b.block_time;
+      const payload = {
+        ...(b.id ? { id: b.id } : {}),
+        user_id: user.id,
+        block_time: normalizedTime,
+        title: b.title.trim(),
+        description: b.description.trim(),
+        estimated_kcal: b.estimated_kcal,
+        estimated_protein_g: b.estimated_protein_g,
+        sort_order: b.sort_order ?? 1,
+        is_active: true,
+      };
+      const query = b.id
+        ? supabase.from('meal_schedule_blocks').upsert(payload, { onConflict: 'id' })
+        : supabase.from('meal_schedule_blocks').insert(payload);
+      const { data: savedBlock, error: blockErr } = await query.select('*').single();
+      if (blockErr) throw blockErr;
+      return NextResponse.json({ ok: true, data: savedBlock });
+    }
+
     const parsed = FoodLogSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
@@ -142,7 +189,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: false, error: 'Unauthenticated' }, { status: 401 });
     }
     const { user, supabase } = auth;
-    const { logDate, input_mode, raw_query, storage_image_path, ai_confidence, items } =
+    const { id, logged_at, logDate, input_mode, raw_query, storage_image_path, ai_confidence, items } =
       parsed.data;
 
     const total_kcal = Math.round(items.reduce((s, i) => s + i.kcal, 0));
@@ -150,23 +197,27 @@ export async function POST(req: Request) {
     const total_carbs_g = Math.round(items.reduce((s, i) => s + i.carbs_g, 0) * 10) / 10;
     const total_fat_g = Math.round(items.reduce((s, i) => s + i.fat_g, 0) * 10) / 10;
 
-    const { data, error } = await supabase
-      .from('extra_food_logs')
-      .insert({
-        user_id: user.id,
-        log_date: logDate,
-        input_mode,
-        raw_query: raw_query ?? null,
-        storage_image_path: storage_image_path ?? null,
-        items_json: items,
-        total_kcal,
-        total_protein_g,
-        total_carbs_g,
-        total_fat_g,
-        ai_confidence: ai_confidence ?? 'manual',
-      })
-      .select('*')
-      .single();
+    const insertRow = {
+      ...(id ? { id } : {}),
+      ...(logged_at ? { logged_at } : {}),
+      user_id: user.id,
+      log_date: logDate,
+      input_mode,
+      raw_query: raw_query ?? null,
+      storage_image_path: storage_image_path ?? null,
+      items_json: items,
+      total_kcal,
+      total_protein_g,
+      total_carbs_g,
+      total_fat_g,
+      ai_confidence: ai_confidence ?? 'manual',
+    };
+
+    const query = id
+      ? supabase.from('extra_food_logs').upsert(insertRow, { onConflict: 'id' })
+      : supabase.from('extra_food_logs').insert(insertRow);
+
+    const { data, error } = await query.select('*').single();
 
     if (error) throw error;
     const summary = await recalculateNutritionHabits(supabase, user.id, logDate);

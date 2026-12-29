@@ -14,6 +14,9 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AppShell } from '@/components/swiss/AppShell';
+import { ExpandableSection } from '@/components/motion/ExpandableSection';
+import { MorphIcon } from '@/components/motion/MorphIcon';
+import { MotionButton } from '@/components/motion/MotionButton';
 import { computeAdaptiveTdeeAndRollingFuel } from '@/lib/intelligence';
 import { computeMetabolicTargets } from '@/lib/scoring';
 import { useAppData } from '@/lib/store/AppDataProvider';
@@ -202,6 +205,7 @@ export default function BodyPage() {
   );
   const [snapshotBusy, setSnapshotBusy] = useState(false);
   const [snapshotStatus, setSnapshotStatus] = useState<string | null>(null);
+  const [bioFormError, setBioFormError] = useState<string | null>(null);
 
   const loggedWeeksCount = snapshot.weeklyMilestones.filter(
     (m) => m.morning_weight_kg !== null
@@ -326,11 +330,25 @@ export default function BodyPage() {
 
   async function handleSaveBiometrics(e: React.FormEvent) {
     e.preventDefault();
-    const wKg = displayWeightToKg(parseFloat(weightInput) || 0, prefs.weight_unit);
-    const tKg = displayWeightToKg(parseFloat(targetWeightInput) || 0, prefs.weight_unit);
-    const rKg = displayWeightToKg(parseFloat(weeklyRateInput) || 0.25, prefs.weight_unit);
-    const hCm = parseFloat(heightCmInput) || 0;
-    const age = parseInt(ageInput, 10) || 0;
+    const rawWKg = displayWeightToKg(parseFloat(weightInput) || 0, prefs.weight_unit);
+    const rawTKg = displayWeightToKg(parseFloat(targetWeightInput) || 0, prefs.weight_unit);
+    const rawRKg = displayWeightToKg(parseFloat(weeklyRateInput) || 0.25, prefs.weight_unit);
+    const rawHCm = parseFloat(heightCmInput) || 0;
+    const rawAge = parseInt(ageInput, 10) || 0;
+
+    if (rawWKg < 0 || rawWKg > 350 || rawTKg < 0 || rawTKg > 350 || rawHCm < 0 || rawHCm > 260 || rawAge < 0 || rawAge > 120) {
+      setBioFormError(
+        'Values out of realistic range (Weight 0–350 kg, Height 0–260 cm, Age 0–120). Please adjust and save.'
+      );
+      return;
+    }
+    setBioFormError(null);
+
+    const wKg = roundTo(Math.min(350, Math.max(0, rawWKg)), 2);
+    const tKg = roundTo(Math.min(350, Math.max(0, rawTKg)), 2);
+    const rKg = roundTo(Math.min(2, Math.max(-2, rawRKg)), 2);
+    const hCm = roundTo(Math.min(260, Math.max(0, rawHCm)), 1);
+    const age = Math.min(120, Math.max(0, rawAge));
 
     const nextTargets =
       wKg > 0 && hCm > 0 && age > 0
@@ -349,10 +367,10 @@ export default function BodyPage() {
           };
 
     const finalCalories = calorieOverride.trim()
-      ? Math.max(0, parseInt(calorieOverride, 10) || 0)
+      ? Math.min(10000, Math.max(0, parseInt(calorieOverride, 10) || 0))
       : nextTargets.recommendedCalories;
     const finalProtein = proteinOverride.trim()
-      ? Math.max(0, parseInt(proteinOverride, 10) || 0)
+      ? Math.min(500, Math.max(0, parseInt(proteinOverride, 10) || 0))
       : nextTargets.proteinTargetG;
 
     const parsedBodyFat = parseFloat(bodyFatInput);
@@ -374,11 +392,11 @@ export default function BodyPage() {
       weekly_rate_kg: rKg,
       daily_calorie_target: finalCalories,
       daily_protein_target_g: finalProtein,
-      waist_cm: displayMeasurementToCm(parseFloat(waistInput) || 0, prefs.measurement_unit),
-      chest_cm: displayMeasurementToCm(parseFloat(chestInput) || 0, prefs.measurement_unit),
-      arms_cm: displayMeasurementToCm(parseFloat(armsInput) || 0, prefs.measurement_unit),
-      shoulders_cm: displayMeasurementToCm(parseFloat(shouldersInput) || 0, prefs.measurement_unit),
-      thighs_cm: displayMeasurementToCm(parseFloat(thighsInput) || 0, prefs.measurement_unit),
+      waist_cm: Math.min(300, Math.max(0, displayMeasurementToCm(parseFloat(waistInput) || 0, prefs.measurement_unit))),
+      chest_cm: Math.min(300, Math.max(0, displayMeasurementToCm(parseFloat(chestInput) || 0, prefs.measurement_unit))),
+      arms_cm: Math.min(300, Math.max(0, displayMeasurementToCm(parseFloat(armsInput) || 0, prefs.measurement_unit))),
+      shoulders_cm: Math.min(300, Math.max(0, displayMeasurementToCm(parseFloat(shouldersInput) || 0, prefs.measurement_unit))),
+      thighs_cm: Math.min(300, Math.max(0, displayMeasurementToCm(parseFloat(thighsInput) || 0, prefs.measurement_unit))),
       notes: 'Updated via Clock Current Stats',
     });
     setEditingBio(false);
@@ -386,8 +404,13 @@ export default function BodyPage() {
 
   async function handleLogWeek(e: React.FormEvent) {
     e.preventDefault();
-    const wKg = displayWeightToKg(parseFloat(weekWeightInput) || 62.0, prefs.weight_unit);
-    await logWeeklyWeighIn(weekToLog, wKg, {
+    const rawWKg = displayWeightToKg(parseFloat(weekWeightInput) || 62.0, prefs.weight_unit);
+    if (rawWKg < 25 || rawWKg > 350) {
+      setBioFormError('Weekly weigh-in weight must be between 25 kg and 350 kg.');
+      return;
+    }
+    setBioFormError(null);
+    await logWeeklyWeighIn(Math.min(16, Math.max(1, weekToLog)), roundTo(rawWKg, 2), {
       hitOverload: weekOverloadHit,
       budgetAdhered: weekBudgetOk,
       topPrNote: weekPrNote.trim() || undefined,
@@ -446,15 +469,28 @@ export default function BodyPage() {
               ATHLETE BIOMETRICS
             </h2>
           </div>
-          <button
+          <MotionButton
             type="button"
-            onClick={() => setEditingBio((v) => !v)}
-            className="tactile-keycap px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center gap-1.5"
+            magnetic
+            onClick={() => {
+              setEditingBio((v) => !v);
+              setBioFormError(null);
+            }}
+            className="tactile-keycap min-h-[44px] md:min-h-0 px-3 py-2 md:py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center gap-1.5"
           >
             <Scale className="w-3.5 h-3.5" />
             {editingBio ? 'Cancel' : 'Clock Current Stats'}
-          </button>
+          </MotionButton>
         </div>
+
+        {bioFormError && (
+          <div
+            role="alert"
+            className="editorial-border rounded-sm p-2.5 bg-light-danger/10 text-light-danger dark:text-dark-danger font-mono text-label-sm"
+          >
+            {bioFormError}
+          </div>
+        )}
 
         {!editingBio ? (
           <>
@@ -764,12 +800,14 @@ export default function BodyPage() {
                 <option value="very_active">Very Active (1.725x)</option>
               </select>
             </label>
-            <button
+            <MotionButton
               type="submit"
-              className="col-span-2 sm:col-span-3 tactile-keycap py-2 rounded-sm bg-light-success text-light-on-success dark:bg-dark-success dark:text-dark-on-success font-headline text-label-lg uppercase"
+              magnetic
+              outerClassName="col-span-2 sm:col-span-3 w-full"
+              className="w-full min-h-[44px] md:min-h-0 tactile-keycap py-2 rounded-sm bg-light-success text-light-on-success dark:bg-dark-success dark:text-dark-on-success font-headline text-label-lg uppercase inline-flex items-center justify-center"
             >
               Save Stats &amp; Sync Targets with AI Coach
-            </button>
+            </MotionButton>
           </form>
         )}
       </section>
@@ -918,7 +956,7 @@ export default function BodyPage() {
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-          <label className="sm:col-span-6 flex flex-col gap-1">
+          <label className="sm:col-span-5 flex flex-col gap-1 min-w-0">
             <span className="font-mono text-label-sm uppercase text-light-muted">
               Pose / Check-In Note
             </span>
@@ -928,10 +966,10 @@ export default function BodyPage() {
               placeholder="e.g. Fasted morning front relaxed"
               value={snapshotNote}
               onChange={(e) => setSnapshotNote(e.target.value)}
-              className="editorial-border px-2.5 py-1.5 rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-body text-body-md"
+              className="editorial-border min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-body text-body-md w-full"
             />
           </label>
-          <label className="sm:col-span-2 flex flex-col gap-1">
+          <label className="sm:col-span-3 flex flex-col gap-1 min-w-0">
             <span className="font-mono text-label-sm uppercase text-light-muted">
               Weight ({prefs.weight_unit})
             </span>
@@ -939,10 +977,11 @@ export default function BodyPage() {
               type="number"
               step="0.1"
               min="0"
+              max="350"
               placeholder="Optional"
               value={snapshotWeightInput}
               onChange={(e) => setSnapshotWeightInput(e.target.value)}
-              className="editorial-border px-2.5 py-1.5 rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-mono text-mono-md"
+              className="editorial-border min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60 font-mono text-mono-md w-full"
             />
           </label>
           <div className="sm:col-span-4">
@@ -954,15 +993,17 @@ export default function BodyPage() {
               className="hidden"
               aria-label="Upload progress snapshot photo"
             />
-            <button
+            <MotionButton
               type="button"
+              magnetic
+              outerClassName="w-full"
               disabled={snapshotBusy}
               onClick={() => snapshotInputRef.current?.click()}
-              className="w-full tactile-keycap py-2 px-3 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+              className="w-full min-h-[44px] md:min-h-0 tactile-keycap py-2 px-3 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
             >
               <Camera className="w-3.5 h-3.5" />
               {snapshotBusy ? 'Compressing...' : 'Add Progress Photo'}
-            </button>
+            </MotionButton>
           </div>
         </div>
 
@@ -1012,14 +1053,15 @@ export default function BodyPage() {
                       {snap.note || 'Progress check-in'}
                     </span>
                   </div>
-                  <button
+                  <MotionButton
                     type="button"
+                    tooltip={`Delete snapshot ${snap.snapshot_date}`}
                     aria-label={`Delete snapshot ${snap.snapshot_date}`}
                     onClick={() => void deleteProgressSnapshot(snap.id)}
-                    className="p-1.5 rounded-sm text-light-danger dark:text-dark-danger hover:bg-light-danger/10 shrink-0"
+                    className="min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 p-2 md:p-1.5 rounded-sm text-light-danger dark:text-dark-danger hover:bg-light-danger/10 shrink-0 flex items-center justify-center"
                   >
                     <Trash2 className="w-4 h-4" />
-                  </button>
+                  </MotionButton>
                 </div>
               </article>
             ))}
@@ -1088,34 +1130,37 @@ export default function BodyPage() {
             />
             Budget OK
           </label>
-          <button
+          <MotionButton
             type="submit"
-            className="col-span-2 tactile-keycap py-2 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase"
+            magnetic
+            outerClassName="col-span-2 w-full"
+            className="w-full tactile-keycap py-2 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center"
           >
             Record Week {weekToLog}
-          </button>
+          </MotionButton>
         </form>
 
         {/* Collapsible 16-Week Weigh-In Log Table */}
         <div className="pt-3 border-t border-light-border-ink/15 dark:border-dark-border-ink/25 flex flex-col gap-3">
-          <button
+          <MotionButton
             type="button"
             aria-expanded={showWeighInTable}
             onClick={() => setShowWeighInTable((v) => !v)}
-            className="w-full py-2 px-3 rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 flex items-center justify-between font-mono text-label-sm uppercase hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors"
+            className="w-full min-h-[44px] md:min-h-0 py-2 px-3 rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 flex items-center justify-between font-mono text-label-sm uppercase hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors"
           >
             <span>
               {showWeighInTable ? 'Hide' : 'Show'} 16-Week Weigh-In Log (
               {snapshot.weeklyMilestones.length} rows)
             </span>
-            {showWeighInTable ? (
-              <ChevronUp className="w-4 h-4" />
-            ) : (
-              <ChevronDown className="w-4 h-4" />
-            )}
-          </button>
+            <MorphIcon
+              active={showWeighInTable}
+              inactiveIcon={<ChevronDown className="w-4 h-4" />}
+              activeIcon={<ChevronUp className="w-4 h-4" />}
+              className="w-4 h-4"
+            />
+          </MotionButton>
 
-          {showWeighInTable && (
+          <ExpandableSection open={showWeighInTable}>
             <div className="overflow-x-auto">
               <table className="w-full text-left font-mono text-label-sm tabular-nums">
                 <thead>
@@ -1154,7 +1199,7 @@ export default function BodyPage() {
                 </tbody>
               </table>
             </div>
-          )}
+          </ExpandableSection>
         </div>
       </section>
     </AppShell>

@@ -5,7 +5,7 @@ import {
   resolveGeminiApiKey,
 } from '@/lib/gemini/client';
 import { estimateFoodFromImage, FoodAnalysisError } from '@/lib/gemini/food-vision';
-import { getAuthenticatedUser } from '@/lib/supabase/server';
+import { getAuthenticatedUser, isSupabaseConfigured } from '@/lib/supabase/server';
 
 const MAX_IMAGE_BYTES = 512 * 1024; // 512 KB hard server limit
 
@@ -35,6 +35,11 @@ function parseOptionalPositiveNumber(val: FormDataEntryValue | null, max: number
 
 export async function POST(req: Request) {
   try {
+    const auth = await getAuthenticatedUser().catch(() => null);
+    if (!auth && isSupabaseConfigured()) {
+      return NextResponse.json({ ok: false, error: 'Unauthenticated' }, { status: 401 });
+    }
+
     const form = await req.formData();
     const file = form.get('image');
     const hint = typeof form.get('hint') === 'string' ? String(form.get('hint')).slice(0, 200) : undefined;
@@ -61,7 +66,6 @@ export async function POST(req: Request) {
       );
     }
 
-    const auth = await getAuthenticatedUser().catch(() => null);
     let apiKey: string | null = null;
 
     if (auth) {

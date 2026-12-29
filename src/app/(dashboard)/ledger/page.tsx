@@ -1,14 +1,22 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { Plus, RotateCcw, ShoppingBasket, Sparkles, Trash2 } from 'lucide-react';
+import { Plus, RotateCcw, ShoppingBasket, Sparkles, Trash2, X } from 'lucide-react';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { AppShell } from '@/components/swiss/AppShell';
+import { AnimatedMoney } from '@/components/motion/AnimatedMoney';
+import { ExpandableSection } from '@/components/motion/ExpandableSection';
+import { MorphIcon } from '@/components/motion/MorphIcon';
+import { MotionButton } from '@/components/motion/MotionButton';
+import { SlidingTabButton, SlidingTabList } from '@/components/motion/SlidingTabs';
 import { buildWeeklyGroceryList } from '@/lib/intelligence';
+import { SWISS_SPRING_LAYOUT } from '@/lib/motion-tokens';
 import { useAppData } from '@/lib/store/AppDataProvider';
-import { formatCurrency, roundTo } from '@/lib/units';
+import { roundTo } from '@/lib/units';
 import type { GearPriority } from '@/lib/types';
 
 export default function LedgerPage() {
+  const prefersReduced = useReducedMotion();
   const {
     snapshot,
     budgetTotals,
@@ -109,10 +117,10 @@ export default function LedgerPage() {
     e.preventDefault();
     if (!itemName.trim()) return;
     await upsertBudgetItem({
-      name: itemName.trim(),
-      unit: itemUnit.trim() || 'unit',
-      qty_per_month: itemQty,
-      unit_price: itemPrice,
+      name: itemName.trim().slice(0, 120),
+      unit: itemUnit.trim().slice(0, 30) || 'unit',
+      qty_per_month: Math.min(10000, Math.max(0, Number(itemQty) || 0)),
+      unit_price: Math.min(100000, Math.max(0, Number(itemPrice) || 0)),
     });
     setItemName('');
     setAddingItem(false);
@@ -121,52 +129,49 @@ export default function LedgerPage() {
   return (
     <AppShell title="BUDGET & LEDGER" subtitle="MONTHLY CAP + GROCERY LIST + GEAR">
       {/* Segmented Tabs: Monthly Budget / Grocery List / Gear Checklist */}
-      <div
-        role="tablist"
+      <SlidingTabList
+        id="ledger-section-tabs"
         aria-label="Ledger Section Switcher"
         className="editorial-border rounded-sm bg-light-subtle dark:bg-dark-subtle p-1 grid grid-cols-3 gap-1"
       >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'budget'}
+        <SlidingTabButton
+          active={activeTab === 'budget'}
+          layoutId="ledger-section-tab"
           onClick={() => setActiveTab('budget')}
-          className={`px-1.5 sm:px-3 py-2 rounded-sm font-mono text-[11px] sm:text-label-sm uppercase leading-tight text-center transition-colors ${
+          className={`min-h-[44px] md:min-h-0 px-1.5 sm:px-3 py-2 rounded-sm font-mono text-[11px] sm:text-label-sm uppercase leading-tight text-center transition-colors ${
             activeTab === 'budget'
-              ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+              ? 'text-light-on-primary dark:text-dark-on-primary'
               : 'text-light-muted dark:text-dark-muted'
           }`}
         >
           Monthly Budget
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'grocery'}
+        </SlidingTabButton>
+        <SlidingTabButton
+          active={activeTab === 'grocery'}
+          layoutId="ledger-section-tab"
           onClick={() => setActiveTab('grocery')}
-          className={`px-1.5 sm:px-3 py-2 rounded-sm font-mono text-[11px] sm:text-label-sm uppercase leading-tight text-center transition-colors ${
+          className={`min-h-[44px] md:min-h-0 px-1.5 sm:px-3 py-2 rounded-sm font-mono text-[11px] sm:text-label-sm uppercase leading-tight text-center transition-colors ${
             activeTab === 'grocery'
-              ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+              ? 'text-light-on-primary dark:text-dark-on-primary'
               : 'text-light-muted dark:text-dark-muted'
           }`}
         >
           Grocery List ({groceryList.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'gear'}
+        </SlidingTabButton>
+        <SlidingTabButton
+          active={activeTab === 'gear'}
+          layoutId="ledger-section-tab"
           onClick={() => setActiveTab('gear')}
-          className={`px-1.5 sm:px-3 py-2 rounded-sm font-mono text-[11px] sm:text-label-sm uppercase leading-tight text-center transition-colors ${
+          className={`min-h-[44px] md:min-h-0 px-1.5 sm:px-3 py-2 rounded-sm font-mono text-[11px] sm:text-label-sm uppercase leading-tight text-center transition-colors ${
             activeTab === 'gear'
-              ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+              ? 'text-light-on-primary dark:text-dark-on-primary'
               : 'text-light-muted dark:text-dark-muted'
           }`}
         >
           Gear Checklist (
           {snapshot.gearItems.filter((g) => !g.already_have && g.priority !== 'Skip').length})
-        </button>
-      </div>
+        </SlidingTabButton>
+      </SlidingTabList>
 
       {activeTab === 'grocery' ? (
         <section
@@ -184,16 +189,16 @@ export default function LedgerPage() {
             </div>
             <div className="flex items-center gap-2">
               <span className="editorial-border px-2.5 py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm font-bold tabular-nums">
-                {formatCurrency(groceryTotals.totalWeeklyBill, currency)} / WK
+                <AnimatedMoney value={groceryTotals.totalWeeklyBill} currency={currency} /> / WK
               </span>
               {groceryTotals.shoppedCount > 0 && (
-                <button
+                <MotionButton
                   type="button"
                   onClick={() => persistShopped([])}
                   className="editorial-border px-2 py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1"
                 >
                   <RotateCcw className="w-3 h-3" /> Reset
-                </button>
+                </MotionButton>
               )}
             </div>
           </div>
@@ -204,7 +209,7 @@ export default function LedgerPage() {
                 TOTAL BILL
               </span>
               <span className="font-mono text-mono-md font-bold tabular-nums">
-                {formatCurrency(groceryTotals.totalWeeklyBill, currency)}
+                <AnimatedMoney value={groceryTotals.totalWeeklyBill} currency={currency} />
               </span>
             </div>
             <div className="rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 p-2.5">
@@ -212,7 +217,7 @@ export default function LedgerPage() {
                 REMAINING
               </span>
               <span className="font-mono text-mono-md font-bold tabular-nums">
-                {formatCurrency(groceryTotals.remainingBill, currency)}
+                <AnimatedMoney value={groceryTotals.remainingBill} currency={currency} />
               </span>
             </div>
             <div className="rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 p-2.5">
@@ -261,7 +266,7 @@ export default function LedgerPage() {
                           </span>
                           {item.costPer10gProtein !== null && (
                             <span className="editorial-border px-1.5 py-0.5 rounded-sm bg-light-success/10 text-light-success dark:text-dark-success font-bold">
-                              {formatCurrency(item.costPer10gProtein, currency)} / 10g protein
+                              <AnimatedMoney value={item.costPer10gProtein} currency={currency} /> / 10g protein
                             </span>
                           )}
                           {item.estimatedWeeklyProteinG > 0 && (
@@ -276,7 +281,7 @@ export default function LedgerPage() {
                       </div>
                     </div>
                     <span className="font-mono text-mono-md font-bold tabular-nums shrink-0">
-                      {formatCurrency(item.weeklyCost, currency)}
+                      <AnimatedMoney value={item.weeklyCost} currency={currency} />
                     </span>
                   </label>
                 );
@@ -289,23 +294,23 @@ export default function LedgerPage() {
               EST. WEEKLY PROTEIN: ~{groceryTotals.totalWeeklyProteinG}G
             </span>
             <span className="font-bold">
-              TOTAL WEEKLY BILL: {formatCurrency(groceryTotals.totalWeeklyBill, currency)}
+              TOTAL WEEKLY BILL: <AnimatedMoney value={groceryTotals.totalWeeklyBill} currency={currency} />
             </span>
           </footer>
         </section>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="grid grid-cols-1 2xl:grid-cols-12 gap-6 items-start">
           {/* Monthly Lean Bulk Budget Board */}
           <section
             aria-label="Monthly Budget Board"
             className={`${
               activeTab === 'budget' ? 'flex' : 'hidden lg:flex'
-            } lg:col-span-7 editorial-card rounded bg-light-surface dark:bg-dark-surface p-4 md:p-5 flex-col gap-4`}
+            } 2xl:col-span-7 editorial-card rounded bg-light-surface dark:bg-dark-surface p-4 md:p-5 flex-col gap-4 min-w-0`}
           >
             <div className="flex items-center justify-between gap-2">
               <div>
                 <span className="font-mono text-label-sm uppercase text-light-muted dark:text-dark-muted">
-                  HARD CAP: {formatCurrency(budgetTotals.hardMax, currency)} / MO
+                  HARD CAP: <AnimatedMoney value={budgetTotals.hardMax} currency={currency} /> / MO
                 </span>
                 <h2 className="font-headline text-headline-md-mobile uppercase">MONTHLY BUDGET</h2>
               </div>
@@ -323,10 +328,10 @@ export default function LedgerPage() {
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between font-mono text-mono-md tabular-nums">
                 <span className="font-bold">
-                  {formatCurrency(budgetTotals.totalMonthly, currency)} spent
+                  <AnimatedMoney value={budgetTotals.totalMonthly} currency={currency} /> spent
                 </span>
                 <span className="text-light-muted dark:text-dark-muted">
-                  {formatCurrency(budgetTotals.bufferLeft, currency)} buffer left
+                  <AnimatedMoney value={budgetTotals.bufferLeft} currency={currency} /> buffer left
                 </span>
               </div>
               <div className="w-full h-2.5 rounded-sm bg-light-subtle dark:bg-dark-subtle overflow-hidden">
@@ -343,43 +348,49 @@ export default function LedgerPage() {
 
             {/* Editable Cap & Single Gym Fee Input */}
             <div className="grid grid-cols-3 gap-2.5">
-              <label className="rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 p-2.5 flex flex-col gap-1">
-                <span className="font-mono text-label-sm uppercase text-light-muted">Target Cap</span>
+              <label className="rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 p-2.5 flex flex-col gap-1 min-w-0">
+                <span className="font-mono text-label-sm uppercase text-light-muted truncate">Target Cap</span>
                 <input
                   type="number"
+                  min={0}
+                  max={1000000}
                   value={snapshot.budgetSettings.target_monthly_budget}
                   onChange={(e) =>
                     void updateBudgetSettings({
-                      target_monthly_budget: Number(e.target.value) || 0,
+                      target_monthly_budget: Math.min(1000000, Math.max(0, Number(e.target.value) || 0)),
                     })
                   }
-                  className="bg-transparent font-mono text-mono-md font-bold tabular-nums focus:outline-none border-b border-light-border-ink/25 dark:border-dark-border-ink/35 pb-0.5"
+                  className="bg-transparent w-full min-h-[44px] md:min-h-0 font-mono text-mono-md font-bold tabular-nums focus:outline-none border-b border-light-border-ink/25 dark:border-dark-border-ink/35 pb-0.5"
                 />
               </label>
-              <label className="rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 p-2.5 flex flex-col gap-1">
-                <span className="font-mono text-label-sm uppercase text-light-muted">Hard Max</span>
+              <label className="rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 p-2.5 flex flex-col gap-1 min-w-0">
+                <span className="font-mono text-label-sm uppercase text-light-muted truncate">Hard Max</span>
                 <input
                   type="number"
+                  min={0}
+                  max={1000000}
                   value={snapshot.budgetSettings.hard_max_budget}
                   onChange={(e) =>
                     void updateBudgetSettings({
-                      hard_max_budget: Number(e.target.value) || 0,
+                      hard_max_budget: Math.min(1000000, Math.max(0, Number(e.target.value) || 0)),
                     })
                   }
-                  className="bg-transparent font-mono text-mono-md font-bold tabular-nums focus:outline-none border-b border-light-border-ink/25 dark:border-dark-border-ink/35 pb-0.5"
+                  className="bg-transparent w-full min-h-[44px] md:min-h-0 font-mono text-mono-md font-bold tabular-nums focus:outline-none border-b border-light-border-ink/25 dark:border-dark-border-ink/35 pb-0.5"
                 />
               </label>
-              <label className="rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 p-2.5 flex flex-col gap-1">
-                <span className="font-mono text-label-sm uppercase text-light-muted">Gym Fee/Mo</span>
+              <label className="rounded-sm bg-light-subtle/70 dark:bg-dark-subtle/70 p-2.5 flex flex-col gap-1 min-w-0">
+                <span className="font-mono text-label-sm uppercase text-light-muted truncate">Gym Fee/Mo</span>
                 <input
                   type="number"
+                  min={0}
+                  max={100000}
                   value={snapshot.budgetSettings.gym_monthly_fee}
                   onChange={(e) =>
                     void updateBudgetSettings({
-                      gym_monthly_fee: Number(e.target.value) || 0,
+                      gym_monthly_fee: Math.min(100000, Math.max(0, Number(e.target.value) || 0)),
                     })
                   }
-                  className="bg-transparent font-mono text-mono-md font-bold tabular-nums focus:outline-none border-b border-light-border-ink/25 dark:border-dark-border-ink/35 pb-0.5"
+                  className="bg-transparent w-full min-h-[44px] md:min-h-0 font-mono text-mono-md font-bold tabular-nums focus:outline-none border-b border-light-border-ink/25 dark:border-dark-border-ink/35 pb-0.5"
                 />
               </label>
             </div>
@@ -387,18 +398,24 @@ export default function LedgerPage() {
             {/* Food Extras Editable Table */}
             <div className="flex items-center justify-between pt-2 border-t border-light-border-ink/15 dark:border-dark-border-ink/25">
               <span className="font-mono text-label-sm uppercase text-light-muted">
-                FOOD EXTRAS ({formatCurrency(budgetTotals.foodExtrasTotal, currency)})
+                FOOD EXTRAS (<AnimatedMoney value={budgetTotals.foodExtrasTotal} currency={currency} />)
               </span>
-              <button
+              <MotionButton
                 type="button"
                 onClick={() => setAddingItem((v) => !v)}
-                className="editorial-border px-2.5 py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1"
+                className="editorial-border min-h-[44px] md:min-h-0 px-3 md:px-2.5 py-2 md:py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1"
               >
-                <Plus className="w-3.5 h-3.5" /> Add Item
-              </button>
+                <MorphIcon
+                  active={addingItem}
+                  inactiveIcon={<Plus className="w-3.5 h-3.5" />}
+                  activeIcon={<X className="w-3.5 h-3.5" />}
+                  className="w-3.5 h-3.5"
+                />
+                <span>Add Item</span>
+              </MotionButton>
             </div>
 
-            {addingItem && (
+            <ExpandableSection open={addingItem}>
               <form
                 onSubmit={handleAddBudgetItem}
                 className="border-y border-light-border-ink/20 dark:border-dark-border-ink/30 py-3 grid grid-cols-2 sm:grid-cols-4 gap-2"
@@ -406,109 +423,136 @@ export default function LedgerPage() {
                 <input
                   type="text"
                   required
+                  maxLength={120}
                   placeholder="Item name"
                   value={itemName}
                   onChange={(e) => setItemName(e.target.value)}
-                  className="col-span-2 editorial-border px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-body text-body-md"
+                  className="col-span-2 editorial-border min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-body text-body-md"
                 />
                 <input
                   type="number"
                   step="0.1"
+                  min={0}
+                  max={10000}
                   value={itemQty}
-                  onChange={(e) => setItemQty(Number(e.target.value) || 1)}
+                  onChange={(e) => setItemQty(Math.min(10000, Math.max(0, Number(e.target.value) || 0)))}
                   placeholder="Qty/mo"
-                  className="editorial-border px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md"
+                  className="editorial-border min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md"
                 />
                 <input
                   type="number"
                   step="0.5"
+                  min={0}
+                  max={100000}
                   value={itemPrice}
-                  onChange={(e) => setItemPrice(Number(e.target.value) || 0)}
+                  onChange={(e) => setItemPrice(Math.min(100000, Math.max(0, Number(e.target.value) || 0)))}
                   placeholder="Unit price"
-                  className="editorial-border px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md"
+                  className="editorial-border min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md"
                 />
                 <input
                   type="text"
+                  maxLength={30}
                   value={itemUnit}
                   onChange={(e) => setItemUnit(e.target.value)}
                   placeholder="Unit (kg/L/pcs)"
-                  className="editorial-border px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md"
+                  className="editorial-border min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md"
                 />
-                <button
+                <MotionButton
                   type="submit"
-                  className="col-span-1 sm:col-span-3 tactile-keycap py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase"
+                  magnetic
+                  outerClassName="col-span-1 sm:col-span-3 w-full"
+                  className="tactile-keycap w-full min-h-[44px] md:min-h-0 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center"
                 >
                   Add to Monthly Ledger
-                </button>
+                </MotionButton>
               </form>
-            )}
+            </ExpandableSection>
 
-            <div className="overflow-x-auto">
+            <div className="w-full overflow-x-auto">
               <table className="w-full text-left font-mono text-label-sm tabular-nums">
                 <thead>
                   <tr className="border-b border-light-border-ink/25 dark:border-dark-border-ink/35 text-light-muted dark:text-dark-muted">
-                    <th className="py-2 pr-2">ITEM</th>
-                    <th className="py-2 pr-2">QTY/MO</th>
-                    <th className="py-2 pr-2">PRICE</th>
-                    <th className="py-2 text-right">MONTHLY</th>
-                    <th className="py-2 pl-2"></th>
+                    <th className="py-2 pr-1.5">ITEM</th>
+                    <th className="py-2 pr-1.5">QTY</th>
+                    <th className="py-2 pr-1.5">PRICE</th>
+                    <th className="py-2 text-right">TOTAL</th>
+                    <th className="py-2 pl-1"></th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-light-border-ink/15 dark:divide-dark-border-ink/25">
+                  <AnimatePresence initial={false}>
                   {snapshot.budgetItems.map((item) => (
-                    <tr key={item.id}>
-                      <td className="py-3 pr-2 font-label text-label-lg">{item.name}</td>
-                      <td className="py-3 pr-2 whitespace-nowrap">
+                    <motion.tr
+                      key={item.id}
+                      layout
+                      initial={prefersReduced ? false : { opacity: 0, y: -4 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={prefersReduced ? { opacity: 0 } : { opacity: 0, x: -12 }}
+                      transition={prefersReduced ? { duration: 0 } : SWISS_SPRING_LAYOUT}
+                    >
+                      <td className="py-2.5 pr-1.5 font-label text-label-lg max-w-[110px] sm:max-w-none truncate">
+                        {item.name}
+                        <span className="block sm:hidden font-mono text-[10px] text-light-muted">
+                          {item.unit}
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-1.5 whitespace-nowrap">
                         <input
                           type="number"
                           step="0.1"
+                          min={0}
+                          max={10000}
                           value={item.qty_per_month}
                           onChange={(e) =>
                             void upsertBudgetItem({
                               ...item,
-                              qty_per_month: Math.max(0, Number(e.target.value) || 0),
+                              qty_per_month: Math.min(10000, Math.max(0, Number(e.target.value) || 0)),
                             })
                           }
                           aria-label={`${item.name} quantity`}
-                          className="border border-light-border-ink/25 dark:border-dark-border-ink/35 w-14 px-1.5 py-1 rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60"
+                          className="border border-light-border-ink/25 dark:border-dark-border-ink/35 w-12 sm:w-14 min-h-[44px] md:min-h-0 px-1 py-1 rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60"
                         />{' '}
-                        <span className="text-light-muted">{item.unit}</span>
+                        <span className="hidden sm:inline text-light-muted">{item.unit}</span>
                       </td>
-                      <td className="py-3 pr-2">
+                      <td className="py-2.5 pr-1.5">
                         <input
                           type="number"
                           step="0.5"
+                          min={0}
+                          max={100000}
                           value={item.unit_price}
                           onChange={(e) =>
                             void upsertBudgetItem({
                               ...item,
-                              unit_price: Math.max(0, Number(e.target.value) || 0),
+                              unit_price: Math.min(100000, Math.max(0, Number(e.target.value) || 0)),
                             })
                           }
                           aria-label={`${item.name} unit price`}
-                          className="border border-light-border-ink/25 dark:border-dark-border-ink/35 w-14 px-1.5 py-1 rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60"
+                          className="border border-light-border-ink/25 dark:border-dark-border-ink/35 w-12 sm:w-14 min-h-[44px] md:min-h-0 px-1 py-1 rounded-sm bg-light-subtle/60 dark:bg-dark-subtle/60"
                         />
                       </td>
-                      <td className="py-3 text-right font-bold whitespace-nowrap">
-                        {formatCurrency(item.qty_per_month * item.unit_price, currency)}
+                      <td className="py-2.5 text-right font-bold whitespace-nowrap">
+                        <AnimatedMoney value={item.qty_per_month * item.unit_price} currency={currency} />
                       </td>
-                      <td className="py-3 pl-2 text-right">
-                        <button
+                      <td className="py-2.5 pl-1 text-right">
+                        <MotionButton
                           type="button"
                           onClick={() => void deleteBudgetItem(item.id)}
+                          tooltip={`Remove ${item.name}`}
                           aria-label={`Remove ${item.name}`}
-                          className="text-light-danger dark:text-dark-danger p-1"
+                          className="text-light-danger dark:text-dark-danger min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 p-2 md:p-1 inline-flex items-center justify-center rounded-sm"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        </MotionButton>
                       </td>
-                    </tr>
+                    </motion.tr>
                   ))}
+                  </AnimatePresence>
                 </tbody>
               </table>
             </div>
 
-            <button
+            <MotionButton
               type="button"
               onClick={() => {
                 setCoachOpen(true);
@@ -516,11 +560,11 @@ export default function LedgerPage() {
                   "I'm short ₹500 this month. Suggest protein-per-rupee swaps to keep >=125g protein."
                 );
               }}
-              className="tactile-keycap w-full py-2.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center justify-center gap-2"
+              className="tactile-keycap w-full min-h-[44px] md:min-h-0 py-2.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center justify-center gap-2"
             >
               <Sparkles className="w-4 h-4 text-light-primary dark:text-dark-primary" />
               Ask AI Coach to Optimize Budget
-            </button>
+            </MotionButton>
           </section>
 
           {/* One-Time Gear & Supplements Checklist */}
@@ -528,7 +572,7 @@ export default function LedgerPage() {
             aria-label="Gear and Supplements"
             className={`${
               activeTab === 'gear' ? 'flex' : 'hidden lg:flex'
-            } lg:col-span-5 editorial-card rounded bg-light-surface dark:bg-dark-surface p-4 md:p-5 flex-col gap-4`}
+            } 2xl:col-span-5 editorial-card rounded bg-light-surface dark:bg-dark-surface p-4 md:p-5 flex-col gap-4 min-w-0`}
           >
             <div className="flex items-center justify-between">
               <h2 className="font-headline text-headline-md-mobile uppercase">
@@ -539,24 +583,27 @@ export default function LedgerPage() {
               </span>
             </div>
 
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5" role="tablist">
+            <SlidingTabList
+              id="ledger-gear-tabs"
+              aria-label="Gear priority filter"
+              className="flex flex-wrap items-center gap-1.5"
+            >
               {(['All', 'Must', 'Useful', 'Later', 'Skip'] as const).map((tier) => (
-                <button
+                <SlidingTabButton
                   key={tier}
-                  type="button"
-                  role="tab"
-                  aria-selected={gearFilter === tier}
+                  active={gearFilter === tier}
+                  layoutId="ledger-gear-tab"
                   onClick={() => setGearFilter(tier)}
-                  className={`border border-light-border-ink/30 dark:border-dark-border-ink/40 px-2.5 py-1 rounded-sm font-mono text-label-sm uppercase shrink-0 ${
+                  className={`border min-h-[44px] md:min-h-0 px-3 md:px-2.5 py-2 md:py-1 rounded-sm font-mono text-label-sm uppercase shrink-0 ${
                     gearFilter === tier
-                      ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary border-transparent'
-                      : 'bg-light-subtle dark:bg-dark-subtle'
+                      ? 'text-light-on-primary dark:text-dark-on-primary border-transparent'
+                      : 'border-light-border-ink/30 dark:border-dark-border-ink/40 bg-light-subtle dark:bg-dark-subtle'
                   }`}
                 >
                   {tier}
-                </button>
+                </SlidingTabButton>
               ))}
-            </div>
+            </SlidingTabList>
 
             <div className="divide-y divide-light-border-ink/15 dark:divide-dark-border-ink/25">
               {visibleGear.map((item) => (
@@ -587,7 +634,8 @@ export default function LedgerPage() {
                     </div>
                   </div>
                   <span className="font-mono text-label-sm tabular-nums shrink-0">
-                    {formatCurrency(item.est_low, currency)}–{formatCurrency(item.est_high, currency)}
+                    <AnimatedMoney value={item.est_low} currency={currency} />–
+                    <AnimatedMoney value={item.est_high} currency={currency} />
                   </span>
                 </label>
               ))}
@@ -598,8 +646,8 @@ export default function LedgerPage() {
                 REMAINING TO BUY (EXCL. SKIP)
               </span>
               <span className="font-bold">
-                {formatCurrency(remainingGearTotals.low, currency)} –{' '}
-                {formatCurrency(remainingGearTotals.high, currency)}
+                <AnimatedMoney value={remainingGearTotals.low} currency={currency} /> –{' '}
+                <AnimatedMoney value={remainingGearTotals.high} currency={currency} />
               </span>
             </footer>
           </section>

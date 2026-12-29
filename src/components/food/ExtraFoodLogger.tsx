@@ -16,6 +16,8 @@ import {
   X,
 } from 'lucide-react';
 import { motion, useReducedMotion } from 'framer-motion';
+import { MotionButton } from '@/components/motion/MotionButton';
+import { SlidingTabButton, SlidingTabList } from '@/components/motion/SlidingTabs';
 import { useAppData } from '@/lib/store/AppDataProvider';
 import type { ExtraFoodItem } from '@/lib/types';
 
@@ -126,6 +128,7 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
   const abortRef = useRef<AbortController | null>(null);
   const previewUrlRef = useRef<string | null>(null);
   const lastFailedRef = useRef<FailedEstimatePayload | null>(null);
+  const draftResultRef = useRef<HTMLDivElement | null>(null);
 
   const [mode, setMode] = useState<'text' | 'photo' | 'fridge_plan'>('text');
   const [textQuery, setTextQuery] = useState('');
@@ -323,6 +326,12 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
         setSuggestedMealName(null);
         setPrepSteps(null);
       }
+      requestAnimationFrame(() => {
+        draftResultRef.current?.scrollIntoView({
+          behavior: prefersReduced ? 'auto' : 'smooth',
+          block: 'nearest',
+        });
+      });
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         if (timedOut) {
@@ -552,51 +561,48 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
           </h2>
         </div>
 
-        <div
-          role="tablist"
+        <SlidingTabList
+          id="food-mode-tabs"
           aria-label="Food logging mode"
           className="editorial-border grid grid-cols-3 sm:inline-flex rounded-sm bg-light-subtle dark:bg-dark-subtle p-0.5 gap-0.5 shrink-0"
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'text'}
+          <SlidingTabButton
+            active={mode === 'text'}
+            layoutId="food-mode-tab"
             onClick={() => switchMode('text')}
-            className={`px-2.5 py-1 rounded-sm font-mono text-label-sm uppercase ${
+            className={`min-h-[44px] md:min-h-0 px-2.5 py-1.5 md:py-1 rounded-sm font-mono text-label-sm uppercase ${
               mode === 'text'
-                ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+                ? 'text-light-on-primary dark:text-dark-on-primary'
                 : 'text-light-muted dark:text-dark-muted'
             }`}
           >
             Type
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'photo'}
+          </SlidingTabButton>
+          <SlidingTabButton
+            active={mode === 'photo'}
+            layoutId="food-mode-tab"
             onClick={() => switchMode('photo')}
-            className={`px-2.5 py-1 rounded-sm font-mono text-label-sm uppercase ${
+            className={`min-h-[44px] md:min-h-0 px-2.5 py-1.5 md:py-1 rounded-sm font-mono text-label-sm uppercase ${
               mode === 'photo'
-                ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+                ? 'text-light-on-primary dark:text-dark-on-primary'
                 : 'text-light-muted dark:text-dark-muted'
             }`}
           >
             Photo
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'fridge_plan'}
+          </SlidingTabButton>
+          <SlidingTabButton
+            active={mode === 'fridge_plan'}
+            layoutId="food-mode-tab"
             onClick={() => switchMode('fridge_plan')}
-            className={`px-2 py-1 rounded-sm font-mono text-label-sm uppercase whitespace-nowrap ${
+            className={`min-h-[44px] md:min-h-0 px-2 py-1.5 md:py-1 rounded-sm font-mono text-label-sm uppercase whitespace-nowrap ${
               mode === 'fridge_plan'
-                ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+                ? 'text-light-on-primary dark:text-dark-on-primary'
                 : 'text-light-muted dark:text-dark-muted'
             }`}
           >
             Fridge Plan
-          </button>
-        </div>
+          </SlidingTabButton>
+        </SlidingTabList>
       </div>
 
       {interruptedBanner && (
@@ -644,13 +650,15 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
               aria-label="Extra food text and quantity"
               className="editorial-border flex-1 min-w-0 px-3 py-2 rounded-sm bg-light-subtle dark:bg-dark-subtle font-body text-body-md focus:outline-none focus:ring-2 focus:ring-light-primary dark:focus:ring-dark-primary"
             />
-            <button
+            <MotionButton
               type="submit"
+              magnetic
+              outerClassName="shrink-0"
               disabled={scanning}
-              className="tactile-keycap px-3.5 sm:px-4 py-2 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase shrink-0 disabled:opacity-50"
+              className="tactile-keycap min-h-[44px] md:min-h-0 px-3.5 sm:px-4 py-2 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center disabled:opacity-50"
             >
               {scanning ? 'SCANNING...' : 'ESTIMATE'}
-            </button>
+            </MotionButton>
           </div>
           {(textQuery.length > 380 || isOverCharLimit) && (
             <span
@@ -769,13 +777,15 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
                 aria-label="Fridge ingredients or label details"
                 className="editorial-border flex-1 min-w-0 px-3 py-2 rounded-sm bg-light-subtle dark:bg-dark-subtle font-body text-body-md focus:outline-none focus:ring-2 focus:ring-light-primary dark:focus:ring-dark-primary"
               />
-              <button
+              <MotionButton
                 type="submit"
+                magnetic
+                outerClassName="shrink-0"
                 disabled={scanning}
-                className="tactile-keycap px-3 py-2 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase shrink-0 disabled:opacity-50"
+                className="tactile-keycap min-h-[44px] md:min-h-0 px-3 py-2 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center disabled:opacity-50"
               >
                 {scanning ? 'BUILDING...' : 'BUILD MEAL'}
-              </button>
+              </MotionButton>
             </div>
             <div className="flex flex-wrap gap-1.5">
               {[
@@ -888,6 +898,8 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
       {/* Editable Itemized Breakdown */}
       {draftItems && draftItems.length > 0 && (
         <motion.div
+          ref={draftResultRef}
+          data-testid="food-draft-result"
           initial={prefersReduced ? false : { opacity: 0, y: 6 }}
           animate={{ opacity: 1, y: 0 }}
           className="editorial-border rounded-sm bg-light-canvas dark:bg-dark-canvas p-3 flex flex-col gap-2.5"
@@ -899,14 +911,15 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
                 ? `MEAL PLAN (${confidence.toUpperCase()})`
                 : `DETECTED ITEMS (${confidence.toUpperCase()} CONFIDENCE)`}
             </span>
-            <button
+            <MotionButton
               type="button"
               onClick={clearDraftResults}
+              tooltip="Discard estimate"
               aria-label="Discard estimate"
-              className="text-light-muted hover:text-light-danger"
+              className="text-light-muted hover:text-light-danger min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 flex items-center justify-center rounded-sm"
             >
               <X className="w-4 h-4" />
-            </button>
+            </MotionButton>
           </div>
 
           {mode === 'fridge_plan' && suggestedMealName && (
@@ -1034,11 +1047,13 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
             </button>
           </div>
 
-          <button
+          <MotionButton
             type="button"
+            magnetic
+            outerClassName="w-full"
             disabled={saving}
             onClick={() => void confirmAndLog()}
-            className="tactile-keycap w-full py-2.5 rounded-sm bg-light-success text-light-on-success dark:bg-dark-success dark:text-dark-on-success font-headline text-label-lg uppercase flex items-center justify-center gap-1.5 disabled:opacity-60"
+            className="tactile-keycap w-full min-h-[44px] md:min-h-0 py-2.5 rounded-sm bg-light-success text-light-on-success dark:bg-dark-success dark:text-dark-on-success font-headline text-label-lg uppercase flex items-center justify-center gap-1.5 disabled:opacity-60"
           >
             <Check className="w-4 h-4" />
             <span>
@@ -1048,7 +1063,7 @@ export function ExtraFoodLogger({ compact = false }: ExtraFoodLoggerProps) {
                   ? 'Log Meal Plan to Today'
                   : 'Confirm & Add to Today'}
             </span>
-          </button>
+          </MotionButton>
         </motion.div>
       )}
     </section>
