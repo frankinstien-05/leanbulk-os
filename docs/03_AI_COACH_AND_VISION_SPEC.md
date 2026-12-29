@@ -1,19 +1,19 @@
 # 03 — Live AI Performance Coach, Voice & Food Vision Specification
 
 > **Target Agent:** Google Antigravity (AI Orchestration, Tool-Calling, Vision & Voice Implementation)  
-> **Cost Target:** ₹0 / month via Google AI Studio **Gemini API Free Tier** (`gemini-2.5-flash`) + Native Browser Web Speech API
+> **Cost Target:** ₹0 / month via Google AI Studio **Gemini API Free Tier** (`gemini-flash-lite-latest` primary + `gemini-3.5-flash-lite` fallback) + Native Browser Web Speech API
 
 ---
 
 ## 1. AI Model & Voice Architecture (Free-Tier Engineering)
 
-1. **Primary Reasoning & Multimodal Model:** `gemini-2.5-flash` via `@google/genai` SDK on Google AI Studio Free Tier.
-   - **Why:** Supports structured JSON output, parallel function calling, and multimodal image+text food calorie estimation in a single unified SDK. With only 2 allowlisted users (~20–60 combined calls/day), usage stays well inside the free-tier daily quota.
-   - **Rate-Limit Resilience:** Include automatic exponential backoff + fallback to `gemini-2.5-flash-lite` for simple food-text estimation if the primary model returns `429`, plus an optional encrypted BYOK Gemini API key slot in `user_preferences`.
-2. **Voice Interaction Loop (₹0/month, Low Latency):**
-   - **Speech-to-Text (STT):** Browser `SpeechRecognition` / `webkitSpeechRecognition` streams live interim transcript into the Coach input bar (with fallback to text input on unsupported browsers).
-   - **Reasoning & Tool Execution:** Transcript sends to `/api/coach/chat` → `gemini-2.5-flash` runs with live athlete context + tools.
-   - **Text-to-Speech (TTS):** Concise spoken summary (<= 2 sentences) plays via `window.speechSynthesis` (selecting a crisp natural English voice) when `ai_voice_tts_enabled` is true, with an instant mute/stop barge-in button.
+1. **Primary Reasoning & Multimodal Models:** `gemini-flash-lite-latest` (primary low-latency model) with automatic fallback to `gemini-3.5-flash-lite` via `@google/genai` SDK (`src/lib/gemini/client.ts`). Note: `gemini-2.5-flash` returns HTTP `404 NOT_FOUND` (`no longer available to new users`) on this key and is no longer referenced in production code.
+   - **Why:** Supports structured JSON output, multimodal image+text food/equipment vision, and parallel function calling within `$0/mo` Free Tier limits.
+   - **Rate-Limit & Validation Resilience:** Enforces max `30` AI calls/hour per user via Postgres (`ai_rate_limits`), exponential/model fallback on `429`/`503`/timeout, optional encrypted BYOK Gemini key slot, NDJSON streaming with clean UI-only error/retry recovery (`coachErrorsByMsgId`), and up to 4 server-side validation retries for workout splits.
+2. **Voice Interaction Loop (₹0/month, 4 Voice Presets):**
+   - **Speech-to-Text (STT):** Browser `SpeechRecognition` / `webkitSpeechRecognition` supports both tap-to-dictate and Live Hold-to-Talk (`LOOP` continuous mode), streaming transcript straight into the Coach drawer.
+   - **Reasoning & Tool Execution:** Transcript sends to `/api/coach/chat` → Gemini runs with compact live athlete context, `workoutProgressSummary`, `activeWorkoutSplit`, and declared function tools.
+   - **Text-to-Speech (TTS):** Uses browser `window.speechSynthesis` across 4 free presets defined in `src/lib/gemini/voice-presets.ts` — **2 Male** (`us_male`, `british_male`) and **2 Female** (`friday_female`, `calm_female`) — with speed presets (`0.95x`, `1.08x`, `1.25x`), optional `/api/coach/tts` HD synthesis, and instant mute/stop barge-in.
 
 ---
 
@@ -88,8 +88,25 @@ flowchart LR
   Undo -->|"User clicks Undo"| Revert["Restore before_snapshot atomically + set reverted_at"]
 ```
 
-- **Hard Safety Guardrail:** Even in `autopilot` mode, permanently deleting an entire workout day or wiping historical logs always falls back to `Confirm-First`.
-- **Idempotency & Rollback:** Every mutation stores the exact affected rows in `before_snapshot` JSONB before writing, guaranteeing lossless 1-click Undo.
+- **Hard Safety Guardrail:** Even in `autopilot` mode, `update_workout_plan` and `apply_equipment_plan` ALWAYS route through **Confirm-First** with a live `Workout plan approval diff` card (`CoachDrawer.tsx`) showing per-day exercise counts, estimated session duration, weekly muscle sets (`chest`, `back`, `shoulders`, `quads`, `hamstrings`, `arms`), `1–3 RIR`, and progression rules before saving.
+- **Idempotency & Rollback:** Every mutation stores the exact affected rows in `before_snapshot` JSONB (preserving `quality`, `rest_seconds`, `form_cue`, `sort_order`, `is_active` on `workout_exercises` and full day blocks) before writing, guaranteeing lossless 1-click Undo.
+
+---
+
+## 4.5 Workout Plan Validation & Progress Coaching Rules (Enforced in Code)
+
+1. **Intake & Impossibility Gate (`classifyAndEvaluateWorkoutRequest`):**
+   - Before generating a new split, verifies all 5 parameters (`training days`, `experience`, `equipment`, `injuries`, `session length`) and asks concisely if any are missing.
+   - Rejects physiologically unrealistic requests (e.g., full-body hypertrophy on `< 75` weekly minutes or `< 25` minute sessions) and suggests a realistic minimum (`2–3 × 40–45 min/week`).
+2. **Structural Validator (`validateWeeklyWorkoutPlan` in `src/lib/workout-plan-validator.ts`):**
+   - Matches split topology to training days (`2–3`: Full Body, `4`: Upper/Lower, `5–6`: Upper/Lower + Push/Pull/Legs or PPL ×2).
+   - Enforces `10–16` weekly hard sets per major muscle (`chest`, `back`, `shoulders`, `quads`, `hamstrings`, `arms`) across `2+` sessions (`<= 10` sets per muscle per session).
+   - Enforces `5–8` unique non-duplicate exercises per session (or `4+` when explicitly shortened `<= 40 min`) within the session time limit, each with `rep_min`, `rep_max`, `rest_seconds >= 30s`, `target_rir` (`1–3 RIR`), and `progression_rule`.
+   - Separates full replacements (`operation_mode: "replace_split"`) from targeted edits (`operation_mode: "patch_split"`, keeping untouched days and prior logged `workout_sets` intact via non-destructive `is_active: false` retirement and abbreviated token matching such as `db`/`dumbbell` and `bb`/`barbell`).
+   - Invalid proposals trigger up to 4 server-side Gemini retries fed with the full prior draft JSON and per-muscle exercise mapping diagnostics (`buildWorkoutPlanValidationDiagnostic`); invalid plans are **never saved**.
+3. **Progress Coaching (`buildWorkoutProgressionSummary` in `src/lib/workout-logs.ts`):**
+   - Injects summarized working-set trends (`latestDate`, `latestTopWeightKg`, `latestAvgReps`, `trend`, `suggestedNextWeightKg`, `suggestedTargetReps`) directly into Coach context.
+   - Refuses to guess when `hasLoggedHistory === false`, cites actual logged sessions when present, recommends next load/reps per progression rule, and never auto-edits the workout plan.
 
 ---
 

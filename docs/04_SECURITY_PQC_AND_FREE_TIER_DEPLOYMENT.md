@@ -41,7 +41,7 @@ No vague marketing claims—every cryptographic layer below is concrete, standar
 | **Vercel Hobby** | 100 GB bandwidth, 100K serverless invocations/mo | ~2–5 GB bandwidth, ~8K invocations/mo | Static asset caching + IndexedDB offline reads minimize server hits. |
 | **Supabase Free** | 500 MB Postgres DB, 1 GB File Storage, 50K MAU, 500K Edge Function calls/mo | ~15 MB DB/year, ~100 MB photos/year, ~3K push cron calls/mo | **Auto-compress meal photos client-side to `<=150 KB` WebP** + optional 90-day image cleanup job (keeps macro JSON forever, deletes old raw `.webp` files). Keep-alive `pg_cron` job runs daily so Supabase free project never pauses after 7 days of inactivity! |
 | **Cloudflare Free** | Unlimited DNS, PQC TLS 1.3 (`X25519MLKEM768`), 5 WAF rules | 2 users | Proxy DNS (`Proxied` orange cloud) + HSTS + `/api/*` rate limit rule. |
-| **Google AI Studio (Gemini Free Tier)** | Generous daily RPD/RPM on `gemini-2.5-flash` & `gemini-2.5-flash-lite` | ~15–40 calls/day total | Compact context payload (~800 tokens), rule-based proactive triggers (0 LLM tokens until clicked), automatic fallback to `gemini-2.5-flash-lite`. |
+| **Google AI Studio (Gemini Free Tier)** | `$0/mo` RPM/TPM/RPD limits on `gemini-flash-lite-latest` & `gemini-3.5-flash-lite` | ~15–40 calls/day total | Compact context payload (~800–1,200 tokens), rule-based proactive triggers (0 LLM tokens until clicked), automatic fallback from `gemini-flash-lite-latest` to `gemini-3.5-flash-lite`, max 30 calls/hr Postgres rate guard. |
 | **Web Push (VAPID)** | ₹0 (standard browser Push API via `web-push`) | ~14–20 pushes/day | Self-generated VAPID keypair stored in Supabase Edge Function secrets. |
 
 ---
@@ -72,13 +72,13 @@ VAPID_SUBJECT=mailto:<owner-email>
 1. **Supabase Setup:**
    - Create free Supabase project in `ap-south-1` (Mumbai — lowest latency for India).
    - In **Authentication → Providers → Email**, disable public signups (`Enable Sign Ups = OFF` after seeding both allowlisted accounts, or keep ON strictly gated by `trg_enforce_allowlist`).
-   - Run SQL migrations (`001_schema.sql`, `002_rls.sql`, `003_seed_allowlist.sql`) via Supabase CLI (`supabase db push`).
+   - Run SQL migrations `001` through `012` from `supabase/migrations/` via Supabase CLI (`supabase db push`) or SQL Editor.
    - Create private Storage bucket `meal-photos` with `512 KB` max file size and apply folder-scoped RLS.
    - Deploy `dispatch-reminders` Edge Function and schedule `pg_cron` every 15 minutes (also prevents free-tier DB auto-pause).
-2. **Vercel Deployment:**
-   - Connect GitHub repository to Vercel Hobby.
-   - Add all environment variables from Section 4.
-   - Verify production build (`npm run build`) and security headers.
+2. **Vercel Deployment (`leanbulk-os.vercel.app`):**
+   - Connect GitHub repository (`frankinstien-05/leanbulk-os`, `main` branch auto-deploy enabled) to Vercel Hobby.
+   - Add all environment variables from Section 4 (`NEXT_PUBLIC_*`, `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, `APP_MASTER_KEY_256B`, `VAPID_*`).
+   - Verify production build (`npm run build`), Service Worker cache version (`leanbulk-os-v7`), and security headers (`next.config.ts`).
 3. **Cloudflare PQC TLS Layer:**
    - Point domain DNS to Cloudflare (Free Plan) with Proxied CNAME to Vercel.
    - Enable **SSL/TLS → Full (Strict)**, **Minimum TLS Version = 1.3**, **Always Use HTTPS**, and verify **Post-Quantum Cryptography (`X25519MLKEM768`)** is active in browser DevTools.

@@ -9,56 +9,77 @@
 
 ```text
 leanbulk-os/
-├── docs/                          # Place all 6 .md specs here as source of truth
+├── README.md                      # Live project overview, setup, tests, and release summary
+├── docs/                          # Updated product, architecture, AI, security, UI & execution specs
 ├── public/
 │   ├── manifest.webmanifest       # PWA install metadata (Swiss Editorial icons)
-│   └── sw.js                      # Service Worker (offline cache + Web Push handler)
+│   └── sw.js                      # Service Worker (leanbulk-os-v7 offline cache + Web Push actions)
 ├── supabase/
 │   ├── migrations/
 │   │   ├── 001_initial_schema.sql
 │   │   ├── 002_rls_policies.sql
-│   │   └── 003_storage_and_cron.sql
-│   ├── seed.sql                   # Seeds User A baseline (61kg, 8 habits, Mon-Sun split, budget, gear)
+│   │   ├── 003_storage_and_cron.sql
+│   │   ├── 004_allow_zero_unset_biometrics.sql
+│   │   ├── 005_grant_authenticated_table_privileges.sql
+│   │   ├── 006_add_tour_completed.sql
+│   │   ├── 007_performance_indexes_and_storage_cleanup.sql
+│   │   ├── 008_push_delivery_and_voice_prefs.sql
+│   │   ├── 009_pro_suite_features.sql
+│   │   ├── 010_four_voices_and_clean_hydration.sql
+│   │   ├── 011_final_four_free_voices.sql
+│   │   └── 012_eight_item_upgrades.sql
+│   ├── seed.sql                   # Seeds allowlisted baseline setup
 │   └── functions/
 │       └── dispatch-reminders/    # Deno Edge Function for VAPID Web Push
 ├── src/
+│   ├── middleware.ts              # Supabase session cookie refresh & route gating
 │   ├── app/
-│   │   ├── (auth)/login/          # Allowlisted login + Passkey support
+│   │   ├── (auth)/login/          # Allowlisted email/password + magic link login
 │   │   ├── (dashboard)/
 │   │   │   ├── page.tsx           # Today: Athlete Command Center & Daily Check-In
-│   │   │   ├── workout/page.tsx   # Workout Lab & Customizable Double Progression
+│   │   │   ├── workout/page.tsx   # Workout Lab & Persistent 7-Day Weekday Log Engine
 │   │   │   ├── fuel/page.tsx      # Office Meal Timeline + Extra Food Text/Photo Logger
 │   │   │   ├── body/page.tsx      # Clock Current Stats (Biometrics) + 16-Wk Milestones
 │   │   │   ├── ledger/page.tsx    # Monthly Budget + Gear Checklist (NO Gym Shortlist)
-│   │   │   └── settings/page.tsx  # Units, Increments, Habits, Notifications, AI Mode, PQC Export
+│   │   │   └── settings/page.tsx  # Units, Increments, Voices, Timers, AI Mode, PQC Export
 │   │   └── api/
+│   │       ├── bootstrap/route.ts
 │   │       ├── checkin/toggle/route.ts
 │   │       ├── workouts/log-set/route.ts
 │   │       ├── biometrics/route.ts
 │   │       ├── food/estimate-text/route.ts
 │   │       ├── food/estimate-image/route.ts
 │   │       ├── food/log/route.ts
+│   │       ├── ledger/route.ts
+│   │       ├── partner/route.ts
+│   │       ├── plan/regenerate/route.ts
+│   │       ├── settings/route.ts
+│   │       ├── backup/export/route.ts
 │   │       ├── coach/chat/route.ts
+│   │       ├── coach/equipment-plan/route.ts
+│   │       ├── coach/tts/route.ts
 │   │       ├── coach/actions/[id]/confirm/route.ts
 │   │       ├── coach/actions/[id]/undo/route.ts
-│   │       └── push/subscribe/route.ts
-│   ├── components/
-│   │   ├── swiss/                 # Core Swiss Editorial primitives (Card, Stamp, TactileButton, Ring)
-│   │   ├── motion/                # Framer Motion celebrations (XpFloat, SRankStamp, LevelUpPoster)
-│   │   ├── coach/                 # Global Voice/Chat Drawer, ActionCard, Waveform
-│   │   └── food/                  # ExtraFoodModal (Text + Camera/WebP Compressor + Scan Overlay)
+│   │       └── push/{subscribe,test,action}/route.ts
+│   ├── components/                # swiss/, motion/, coach/, food/, body/, review/, scorecard/, tour/, pwa/
 │   └── lib/
 │       ├── supabase/              # server.ts, client.ts, middleware.ts
 │       ├── crypto/                # aes-gcm.ts + pqc-envelope.ts (@noble/post-quantum ML-KEM-768)
-│       ├── units.ts               # Canonical SI <-> kg/lb, cm/ft-in, ml/oz, currency formatter
+│       ├── store/                 # AppDataProvider.tsx
+│       ├── workout-logs.ts        # 7-day weekday cycle resolution, rollover hints & progress summary
+│       ├── workout-plan-validator.ts # Structural plan validation, deduplication & safe patching
+│       ├── training-engine.ts     # 4-quality exercise ordering, warmup & cooldown generation
+│       ├── plan-regeneration.ts   # Deterministic calorie/macro & TDEE safety-clamped engine
+│       ├── intelligence.ts        # Fatigue/deload detection, plate calculator & swaps
+│       ├── units.ts               # Canonical SI <-> kg/lb, cm/ft-in, ml/oz conversion
 │       ├── scoring.ts             # Pure deterministic XP, Day Rank, Level, Stall & Overload math
-│       ├── offline-queue.ts       # IndexedDB mutation queue + background sync
-│       └── gemini/                # client.ts, tools.ts, system-prompt.ts, food-vision.ts
+│       ├── offline-queue.ts       # IndexedDB mutation queue & multi-date workout log persistence
+│       └── gemini/                # client.ts, tools.ts, system-prompt.ts, food-vision.ts, equipment-vision.ts, voice-presets.ts
 ├── tests/
-│   ├── unit/scoring.test.ts       # Vitest tests for XP, Rank, Units, Stall, Custom Increment
-│   ├── security/rls.test.ts       # Cross-user isolation verification (User A vs User B)
-│   └── e2e/core-flows.spec.ts     # Playwright E2E (Check-in, S-Rank, Extra Food, Coach Undo)
-├── next.config.ts                 # Strict CSP, HSTS, security headers
+│   ├── unit/                      # Vitest: scoring, intelligence, voice-presets, workout-logs, workout-plan-validator, upgrades
+│   ├── security/rls.test.ts       # Cross-user isolation & ML-KEM-768 PQC backup verification
+│   └── e2e/                       # Playwright: core-flows.spec.ts & upgrades-8-items.spec.ts
+├── next.config.ts                 # Strict CSP, HSTS, security headers & optimizePackageImports
 └── package.json
 ```
 
@@ -88,7 +109,7 @@ leanbulk-os/
 
 ### Milestone 5: Extra Food Logger (Text + Photo Vision) & Macro Auto-Rollup
 - Build client-side Canvas WebP compressor (`<= 150 KB`) and viewfinder scan animation.
-- Implement `/api/food/estimate-text`, `/api/food/estimate-image`, and `/api/food/log` using `gemini-2.5-flash` structured JSON output.
+- Implement `/api/food/estimate-text`, `/api/food/estimate-image`, and `/api/food/log` using `gemini-flash-lite-latest` (with `gemini-3.5-flash-lite` fallback) structured JSON output (`src/lib/gemini/food-vision.ts`).
 - Wire automatic daily roll-up so extra food calories & protein immediately update `/fuel` gauges and auto-check Surplus/Protein habits on `/`.
 
 ### Milestone 6: Live Voice + Chat AI Performance Coach
@@ -120,4 +141,12 @@ Before marking the build complete, Antigravity must verify and pass every check 
    - Check off 8/8 habits → verify `+XP` animation, `S-Rank` stamp, and persistence across reload.
    - Upload extra food photo → verify WebP compression, macro breakdown card, and automatic daily calorie roll-up.
    - Run AI Coach budget shortfall prompt → verify Confirm-First Action Card applies budget swap AND `Undo` restores exact previous state.
-   - Confirm Lighthouse PWA installability, Performance `>= 90`, Accessibility `>= 95`.
+   - Confirm PWA installability (`manifest.webmanifest`, `public/sw.js` `leanbulk-os-v7`) and verify production deployment (`leanbulk-os.vercel.app`).
+
+---
+
+## 4. Post-Release Updates & Latest Commit (`6c1a741`)
+
+- **Weekday Workout Log Persistence & Rollover (`src/lib/workout-logs.ts`, `src/lib/offline-queue.ts`, `src/app/(dashboard)/workout/page.tsx`):** Replaced single-day drafts with multi-date local + IndexedDB + Supabase persistence keyed by `(date, exerciseId, setNumber)`, `keepalive: true` on set toggles, retired-exercise name joins in `/api/bootstrap`, and local calendar `+7d` rollover resetting checkboxes while retaining previous-week `Last X` hints.
+- **Structural Workout Plan Validation & Progress Coaching (`src/lib/workout-plan-validator.ts`, `src/app/api/coach/chat/route.ts`, `src/lib/gemini/tools.ts`, `src/components/coach/CoachDrawer.tsx`):** Added intake/impossibility gating, weekly muscle volume (`10–16` sets over `2+` sessions, `<=10`/session), `5–8` non-duplicate exercises/day, targeted `patch_split` preservation, up to 4 server retries with diagnostic exercise mappings, mandatory Confirm-First approval diff + Undo, and data-grounded Progress Coaching.
+- **Verified Post-Release Gate:** `tsc --noEmit` (`0` errors), `vitest run` (`7` files / `43` tests passing), `npm run build` (`29` routes), `playwright test` (`tests/e2e/` `8/8` passing), plus mobile offline + weekday rollover UI verification (`17/17` weekday/rollover/progress, `3/3` mobile 390px + offline queue/bootstrap hydration, `26/27` live-Gemini plan matrix with `1` upstream HTTP `503` retry recovery test).
