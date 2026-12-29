@@ -48,10 +48,14 @@ export function createServiceRoleClient() {
  * Extracts verified authenticated user from Supabase session cookie.
  * Returns null if unauthenticated or if Supabase is not configured.
  */
-export async function getAuthenticatedUser() {
+export function isSupabaseConfigured(): boolean {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  if (!url || !anonKey || url.includes('your-project-ref')) {
+  return Boolean(url && anonKey && !url.includes('your-project-ref'));
+}
+
+export async function getAuthenticatedUser() {
+  if (!isSupabaseConfigured()) {
     return null;
   }
   const supabase = await createClient();

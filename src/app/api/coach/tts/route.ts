@@ -1,9 +1,9 @@
 import { GoogleGenAI } from '@google/genai';
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { resolveGeminiApiKey } from '@/lib/gemini/client';
+import { checkAndIncrementAiRateLimit, resolveGeminiApiKey } from '@/lib/gemini/client';
 import { cleanTextForSpeech, getVoicePreset } from '@/lib/gemini/voice-presets';
-import { getAuthenticatedUser } from '@/lib/supabase/server';
+import { getAuthenticatedUser, isSupabaseConfigured } from '@/lib/supabase/server';
 
 const TTS_MODEL = 'gemini-2.5-flash-preview-tts';
 
@@ -70,14 +70,25 @@ function normalizeAudioForBrowser(
 
 export async function POST(req: Request) {
   try {
-    const [body, auth] = await Promise.all([
-      req.json().catch(() => null),
-      getAuthenticatedUser().catch(() => null),
-    ]);
+    const auth = await getAuthenticatedUser().catch(() => null);
+    if (!auth && isSupabaseConfigured()) {
+      return NextResponse.json({ ok: false, error: 'Unauthenticated' }, { status: 401 });
+    }
 
+    const body = await req.json().catch(() => null);
     const parsed = TtsRequestSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json({ ok: false, error: 'Invalid TTS payload' }, { status: 400 });
+    }
+
+    if (auth) {
+      const rate = await checkAndIncrementAiRateLimit(auth.supabase, auth.user.id);
+      if (!rate.allowed) {
+        return NextResponse.json(
+          { ok: false, error: 'Hourly AI quota reached (30/hr). Try again shortly.' },
+          { status: 429 }
+        );
+      }
     }
 
     const apiKey = await resolveGeminiApiKey(auth?.supabase, auth?.user.id);

@@ -1,15 +1,21 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
-import { CalendarCheck, Check, Dumbbell, Edit3, Plus, Send, Trash2, Users, X } from 'lucide-react';
-import { motion, useReducedMotion } from 'framer-motion';
+import { useEffect, useState } from 'react';
+import { CalendarCheck, Check, Dumbbell, Edit3, Plus, Trash2, X } from 'lucide-react';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { AppShell } from '@/components/swiss/AppShell';
 import { CompletionRing } from '@/components/swiss/CompletionRing';
+import { AnimatedMoney } from '@/components/motion/AnimatedMoney';
+import { ExpandableSection } from '@/components/motion/ExpandableSection';
+import { MorphIcon } from '@/components/motion/MorphIcon';
+import { MotionButton } from '@/components/motion/MotionButton';
+import { SlidingTabButton, SlidingTabList } from '@/components/motion/SlidingTabs';
 import { XpFloatPopup } from '@/components/motion/XpFloatPopup';
+import { SWISS_SPRING_LAYOUT } from '@/lib/motion-tokens';
 import { WeeklyReviewCard } from '@/components/review/WeeklyReviewCard';
 import { ScorecardExportButton } from '@/components/scorecard/ScorecardExportButton';
 import { useAppData } from '@/lib/store/AppDataProvider';
-import { formatCurrency, formatVolume, formatWeight } from '@/lib/units';
+import { formatVolume, formatWeight } from '@/lib/units';
 
 export default function TodayPage() {
   const {
@@ -27,9 +33,6 @@ export default function TodayPage() {
     setDailyNote,
     upsertHabit,
     removeHabit,
-    refreshPartnerPulse,
-    sendPartnerNudge,
-    lastNudgeError,
   } = useAppData();
 
   const prefersReduced = useReducedMotion();
@@ -38,17 +41,8 @@ export default function TodayPage() {
   const [addingHabit, setAddingHabit] = useState(false);
   const [newHabitTitle, setNewHabitTitle] = useState('');
   const [newHabitXp, setNewHabitXp] = useState(10);
+  const [habitFormError, setHabitFormError] = useState<string | null>(null);
   const [showSundayPreview, setShowSundayPreview] = useState(false);
-  const [nudgeSending, setNudgeSending] = useState(false);
-  const [nudgeSentMsg, setNudgeSentMsg] = useState<string | null>(null);
-  const nudgeLockRef = useRef(false);
-  const nudgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (nudgeTimerRef.current) clearTimeout(nudgeTimerRef.current);
-    };
-  }, []);
 
   const prefs = snapshot.preferences;
   const latestBio = snapshot.biometrics[0];
@@ -63,42 +57,6 @@ export default function TodayPage() {
   const isSunday = dow === 0;
   const formattedDate = `${WEEKDAYS[dow]}, ${String(displayDateObj.getUTCDate()).padStart(2, '0')} ${MONTHS[displayDateObj.getUTCMonth()]} ${displayDateObj.getUTCFullYear()}`;
   const todayWorkout = snapshot.workoutDays.find((d) => d.day_of_week === dow);
-
-  useEffect(() => {
-    if (snapshot.authenticated && prefs.partner_nudge_enabled && !snapshot.partnerPulse) {
-      void refreshPartnerPulse();
-    }
-  }, [snapshot.authenticated, prefs.partner_nudge_enabled, snapshot.partnerPulse, refreshPartnerPulse]);
-
-  const partnerPulse = snapshot.partnerPulse;
-  const showPartnerBar = Boolean(
-    partnerPulse &&
-      partnerPulse.partner_available &&
-      (partnerPulse.self_enabled || prefs.partner_nudge_enabled)
-  );
-  const latestPartnerNudge = partnerPulse?.recent_nudges?.[0] ?? null;
-
-  async function handleQuickNudge() {
-    if (nudgeLockRef.current) return;
-    if (nudgeTimerRef.current) clearTimeout(nudgeTimerRef.current);
-    if (partnerPulse && !partnerPulse.partner_nudge_enabled) {
-      setNudgeSentMsg('Partner opted out');
-      nudgeTimerRef.current = setTimeout(() => setNudgeSentMsg(null), 2500);
-      return;
-    }
-
-    nudgeLockRef.current = true;
-    setNudgeSending(true);
-    setNudgeSentMsg('Sending...');
-    try {
-      const ok = await sendPartnerNudge("Lock in today's S-Rank & protein target!");
-      setNudgeSentMsg(ok ? 'Nudge sent!' : lastNudgeError || 'Partner offline/disabled');
-      nudgeTimerRef.current = setTimeout(() => setNudgeSentMsg(null), 2500);
-    } finally {
-      nudgeLockRef.current = false;
-      setNudgeSending(false);
-    }
-  }
 
   const completedSet = new Set(snapshot.completedHabitIds);
   const activeHabits = snapshot.habits.filter((h) => h.is_active);
@@ -124,10 +82,16 @@ export default function TodayPage() {
 
   async function handleAddHabit(e: React.FormEvent) {
     e.preventDefault();
-    if (!newHabitTitle.trim()) return;
+    const cleanTitle = newHabitTitle.trim();
+    if (!cleanTitle) {
+      setHabitFormError('Enter a habit name before adding.');
+      return;
+    }
+    const clampedXp = Math.max(1, Math.min(100, Math.round(Number(newHabitXp) || 10)));
+    setHabitFormError(null);
     await upsertHabit({
-      title: newHabitTitle.trim(),
-      xp_value: Math.max(1, Math.min(100, newHabitXp)),
+      title: cleanTitle.slice(0, 120),
+      xp_value: clampedXp,
     });
     setNewHabitTitle('');
     setNewHabitXp(10);
@@ -145,7 +109,7 @@ export default function TodayPage() {
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
-          <button
+          <MotionButton
             type="button"
             onClick={() => setShowSundayPreview((v) => !v)}
             className={`editorial-border px-2.5 py-0.5 rounded-sm font-mono text-label-sm uppercase inline-flex items-center gap-1 ${
@@ -156,69 +120,24 @@ export default function TodayPage() {
           >
             <CalendarCheck className="w-3.5 h-3.5" />
             {isSunday ? 'Sunday Review' : showSundayPreview ? 'Hide Review' : 'Weekly Review'}
-          </button>
-          <button
+          </MotionButton>
+          <MotionButton
             type="button"
             onClick={openLevelUpPreview}
             className="font-mono text-label-sm uppercase underline text-light-muted dark:text-dark-muted hover:text-light-primary dark:hover:text-dark-primary"
           >
             LV {athleteTier.current.level} • {snapshot.streakDays}D STREAK
-          </button>
+          </MotionButton>
         </div>
       </div>
-
-      {/* Compact 2-User Partner Pulse Bar */}
-      {showPartnerBar && partnerPulse && (
-        <section
-          aria-label="Partner Pulse"
-          className="editorial-card rounded bg-light-surface dark:bg-dark-surface px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2"
-        >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <Users className="w-4 h-4 text-light-primary dark:text-dark-primary shrink-0" />
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="font-mono text-label-sm uppercase font-bold truncate">
-                  {partnerPulse.display_name || 'PARTNER'}
-                </span>
-                <span className="editorial-border px-1.5 py-0.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase">
-                  {partnerPulse.latest_day_rank ?? 'Pending'}
-                </span>
-                <span className="font-mono text-label-sm text-light-muted dark:text-dark-muted tabular-nums">
-                  {partnerPulse.streak_days}D STREAK
-                </span>
-              </div>
-              {latestPartnerNudge && (
-                <p className="font-mono text-label-sm text-light-muted dark:text-dark-muted truncate">
-                  {latestPartnerNudge.is_from_me ? 'You: ' : 'Partner: '}
-                  {latestPartnerNudge.message}
-                </p>
-              )}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            disabled={nudgeSending}
-            onClick={() => void handleQuickNudge()}
-            className={`tactile-keycap px-2.5 py-1 rounded-sm font-mono text-label-sm uppercase inline-flex items-center gap-1 shrink-0 disabled:opacity-50 ${
-              partnerPulse.partner_nudge_enabled
-                ? 'bg-light-subtle dark:bg-dark-subtle'
-                : 'bg-light-subtle/60 dark:bg-dark-subtle/60 text-light-muted dark:text-dark-muted'
-            }`}
-          >
-            <Send className="w-3 h-3" />
-            {nudgeSentMsg ?? (nudgeSending ? 'SENDING...' : 'Nudge')}
-          </button>
-        </section>
-      )}
 
       {/* Sunday Review Banner / Toggleable Preview */}
       {(isSunday || showSundayPreview) && activeTab === 'protocol' && (
         <WeeklyReviewCard compact />
       )}
 
-      {/* 4-Card Telemetry Strip (2-col mobile, 4-col desktop) */}
-      <section aria-label="Daily Athlete Telemetry" className="grid grid-cols-2 lg:grid-cols-4 gap-3 md:gap-4">
+      {/* 4-Card Telemetry Strip (2x2 with Coach drawer, 4-col ultra-wide) */}
+      <section aria-label="Daily Athlete Telemetry" className="grid grid-cols-2 2xl:grid-cols-4 gap-3 md:gap-4">
         {/* 1. Total XP & Athlete Rank */}
         <article
           onClick={openLevelUpPreview}
@@ -274,11 +193,11 @@ export default function TodayPage() {
               {todayScore.dayRank}
             </span>
           </header>
-          <div className="flex items-center justify-between gap-2">
-            <div className="min-w-0">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="min-w-0 flex-1">
               <p
                 data-testid="today-xp-display"
-                className="font-mono text-headline-lg-mobile font-bold tabular-nums"
+                className="font-mono text-headline-md-mobile xl:text-headline-lg-mobile font-bold tabular-nums leading-tight truncate"
               >
                 {todayScore.totalXp}/{todayScore.totalPossibleXp}
               </p>
@@ -286,7 +205,9 @@ export default function TodayPage() {
                 TODAY XP
               </span>
             </div>
-            <CompletionRing pct={todayScore.completionPct} />
+            <div className="shrink-0">
+              <CompletionRing pct={todayScore.completionPct} />
+            </div>
           </div>
           <p className="font-mono text-label-sm text-light-muted dark:text-dark-muted truncate">
             {todayScore.dayRank === 'S-Rank'
@@ -339,10 +260,10 @@ export default function TodayPage() {
           </header>
           <div>
             <p className="font-mono text-headline-lg-mobile font-bold tabular-nums">
-              {formatCurrency(budgetTotals.totalMonthly, prefs.currency_symbol)}
+              <AnimatedMoney value={budgetTotals.totalMonthly} currency={prefs.currency_symbol} />
             </p>
             <p className="font-mono text-label-sm text-light-muted dark:text-dark-muted tabular-nums mt-0.5 truncate">
-              Cap: {formatCurrency(budgetTotals.hardMax, prefs.currency_symbol)} / mo
+              Cap: <AnimatedMoney value={budgetTotals.hardMax} currency={prefs.currency_symbol} /> / mo
             </p>
           </div>
           <div className="flex flex-col gap-1">
@@ -357,45 +278,47 @@ export default function TodayPage() {
               />
             </div>
             <span className="font-mono text-label-sm text-light-muted dark:text-dark-muted tabular-nums truncate">
-              {formatCurrency(Math.max(0, budgetTotals.bufferLeft), prefs.currency_symbol)} buffer left
+              <AnimatedMoney
+                value={Math.max(0, budgetTotals.bufferLeft)}
+                currency={prefs.currency_symbol}
+              />{' '}
+              buffer left
             </span>
           </div>
         </article>
       </section>
 
       {/* Segmented View Switcher: Daily Protocol vs 30-Day Scorecard */}
-      <div
-        role="tablist"
+      <SlidingTabList
+        id="today-view-tabs"
         aria-label="Today View Switcher"
         className="editorial-border rounded-sm bg-light-subtle dark:bg-dark-subtle p-1 grid grid-cols-2 sm:inline-grid sm:self-start gap-1"
       >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'protocol'}
+        <SlidingTabButton
+          active={activeTab === 'protocol'}
+          layoutId="today-view-tab"
           onClick={() => setActiveTab('protocol')}
           className={`px-4 py-2 rounded-sm font-mono text-label-sm uppercase transition-colors ${
             activeTab === 'protocol'
-              ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+              ? 'text-light-on-primary dark:text-dark-on-primary'
               : 'text-light-muted dark:text-dark-muted hover:text-light-on-surface dark:hover:text-dark-on-surface'
           }`}
         >
           Daily Protocol ({todayScore.completedCount}/{todayScore.activeCount})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'scorecard'}
+        </SlidingTabButton>
+        <SlidingTabButton
+          active={activeTab === 'scorecard'}
+          layoutId="today-view-tab"
           onClick={() => setActiveTab('scorecard')}
           className={`px-4 py-2 rounded-sm font-mono text-label-sm uppercase transition-colors ${
             activeTab === 'scorecard'
-              ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+              ? 'text-light-on-primary dark:text-dark-on-primary'
               : 'text-light-muted dark:text-dark-muted hover:text-light-on-surface dark:hover:text-dark-on-surface'
           }`}
         >
           30-Day Scorecard ({scorecardAvgPct}%)
-        </button>
-      </div>
+        </SlidingTabButton>
+      </SlidingTabList>
 
       {activeTab === 'protocol' ? (
         /* Interactive Daily Habit Checklist */
@@ -411,67 +334,92 @@ export default function TodayPage() {
               <h2 className="font-headline text-headline-md-mobile uppercase">DAILY HABITS</h2>
             </div>
             <div className="flex items-center gap-2">
-              <button
+              <MotionButton
                 type="button"
-                onClick={() => setAddingHabit((v) => !v)}
-                className="editorial-border px-2.5 py-1.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1 hover:bg-light-canvas dark:hover:bg-dark-canvas"
+                onClick={() => {
+                  setAddingHabit((v) => !v);
+                  setHabitFormError(null);
+                }}
+                className="editorial-border min-h-[44px] md:min-h-0 px-3 md:px-2.5 py-2 md:py-1.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1 hover:bg-light-canvas dark:hover:bg-dark-canvas"
               >
-                <Plus className="w-3.5 h-3.5" /> Habit
-              </button>
-              <button
+                <MorphIcon
+                  active={addingHabit}
+                  inactiveIcon={<Plus className="w-3.5 h-3.5" />}
+                  activeIcon={<X className="w-3.5 h-3.5" />}
+                  className="w-3.5 h-3.5"
+                />
+                <span>Habit</span>
+              </MotionButton>
+              <MotionButton
                 type="button"
                 onClick={() => setEditingHabits((v) => !v)}
-                className={`editorial-border px-2.5 py-1.5 rounded-sm font-mono text-label-sm uppercase inline-flex items-center gap-1 ${
+                className={`editorial-border min-h-[44px] md:min-h-0 px-3 md:px-2.5 py-2 md:py-1.5 rounded-sm font-mono text-label-sm uppercase inline-flex items-center gap-1 ${
                   editingHabits
                     ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
                     : 'bg-light-subtle dark:bg-dark-subtle'
                 }`}
               >
                 <Edit3 className="w-3.5 h-3.5" /> {editingHabits ? 'Done' : 'Edit XP'}
-              </button>
+              </MotionButton>
             </div>
           </div>
 
-          {addingHabit && (
+          <ExpandableSection open={addingHabit}>
             <form
               onSubmit={handleAddHabit}
-              className="border-y border-light-border-ink/20 dark:border-dark-border-ink/30 py-3 flex flex-wrap items-center gap-2"
+              noValidate
+              className="border-y border-light-border-ink/20 dark:border-dark-border-ink/30 py-3 flex flex-col gap-2"
             >
-              <input
-                type="text"
-                required
-                placeholder="New habit name..."
-                value={newHabitTitle}
-                onChange={(e) => setNewHabitTitle(e.target.value)}
-                className="editorial-border flex-1 min-w-[160px] px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-body text-body-md"
-              />
-              <input
-                type="number"
-                min={1}
-                max={100}
-                value={newHabitXp}
-                onChange={(e) => setNewHabitXp(Number(e.target.value) || 10)}
-                aria-label="Habit XP value"
-                className="editorial-border w-20 px-2 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md tabular-nums"
-              />
-              <button
-                type="submit"
-                className="tactile-keycap px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase"
-              >
-                Add
-              </button>
-              <button
-                type="button"
-                onClick={() => setAddingHabit(false)}
-                aria-label="Cancel add habit"
-                className="editorial-border p-1.5 rounded-sm bg-light-subtle dark:bg-dark-subtle"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  maxLength={120}
+                  placeholder="New habit name..."
+                  value={newHabitTitle}
+                  onChange={(e) => {
+                    setNewHabitTitle(e.target.value);
+                    if (habitFormError) setHabitFormError(null);
+                  }}
+                  className="editorial-border flex-1 min-w-[160px] min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-body text-body-md"
+                />
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={newHabitXp}
+                  onChange={(e) =>
+                    setNewHabitXp(Math.max(1, Math.min(100, Math.round(Number(e.target.value) || 1))))
+                  }
+                  aria-label="Habit XP value"
+                  className="editorial-border w-20 min-h-[44px] md:min-h-0 px-2 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md tabular-nums"
+                />
+                <MotionButton
+                  type="submit"
+                  magnetic
+                  className="tactile-keycap min-h-[44px] md:min-h-0 px-3.5 py-2 md:py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase"
+                >
+                  Add
+                </MotionButton>
+                <MotionButton
+                  type="button"
+                  onClick={() => setAddingHabit(false)}
+                  tooltip="Cancel"
+                  aria-label="Cancel add habit"
+                  className="editorial-border min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 p-2 md:p-1.5 rounded-sm bg-light-subtle dark:bg-dark-subtle inline-flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" />
+                </MotionButton>
+              </div>
+              {habitFormError && (
+                <p role="alert" className="font-mono text-label-sm text-light-danger dark:text-dark-danger">
+                  {habitFormError}
+                </p>
+              )}
             </form>
-          )}
+          </ExpandableSection>
 
           <div className="divide-y divide-light-border-ink/15 dark:divide-dark-border-ink/25">
+            <AnimatePresence initial={false}>
             {activeHabits.map((habit) => {
               const checked = completedSet.has(habit.id);
               const floats = celebrations.floatingXpByHabit[habit.id] ?? [];
@@ -482,8 +430,13 @@ export default function TodayPage() {
                   : null;
 
               return (
-                <div
+                <motion.div
                   key={habit.id}
+                  layout
+                  initial={prefersReduced ? false : { opacity: 0, y: -6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={prefersReduced ? { opacity: 0 } : { opacity: 0, x: -16 }}
+                  transition={prefersReduced ? { duration: 0 } : SWISS_SPRING_LAYOUT}
                   data-testid={`habit-row-${habit.slug}`}
                   className={`relative py-3.5 px-2 -mx-2 rounded-sm transition-colors ${
                     checked
@@ -499,14 +452,17 @@ export default function TodayPage() {
                         <input
                           type="text"
                           value={habit.title}
-                          onChange={(e) =>
+                          maxLength={120}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (!val.trim()) return;
                             void upsertHabit({
                               id: habit.id,
-                              title: e.target.value,
+                              title: val.slice(0, 120),
                               xp_value: habit.xp_value,
-                            })
-                          }
-                          className="editorial-border flex-1 px-2 py-1 rounded-sm bg-light-canvas dark:bg-dark-canvas font-label text-label-lg"
+                            });
+                          }}
+                          className="editorial-border flex-1 min-h-[44px] md:min-h-0 px-2 py-1 rounded-sm bg-light-canvas dark:bg-dark-canvas font-label text-label-lg"
                         />
                         <input
                           type="number"
@@ -517,26 +473,27 @@ export default function TodayPage() {
                             void upsertHabit({
                               id: habit.id,
                               title: habit.title,
-                              xp_value: Math.max(1, Number(e.target.value) || 5),
+                              xp_value: Math.min(100, Math.max(1, Math.round(Number(e.target.value) || 5))),
                             })
                           }
-                          className="editorial-border w-16 px-2 py-1 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md tabular-nums"
+                          className="editorial-border w-16 min-h-[44px] md:min-h-0 px-2 py-1 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md tabular-nums"
                         />
-                        <button
+                        <MotionButton
                           type="button"
                           onClick={() => void removeHabit(habit.id)}
+                          tooltip={`Delete ${habit.title}`}
                           aria-label={`Delete ${habit.title}`}
-                          className="text-light-danger dark:text-dark-danger p-1"
+                          className="text-light-danger dark:text-dark-danger min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 p-2 md:p-1 flex items-center justify-center rounded-sm"
                         >
                           <Trash2 className="w-4 h-4" />
-                        </button>
+                        </MotionButton>
                       </div>
                     ) : (
                       <>
                         <button
                           type="button"
                           onClick={() => void toggleHabit(habit.id)}
-                          className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                          className="flex items-center gap-3 min-w-0 flex-1 min-h-[44px] md:min-h-0 text-left"
                         >
                           <motion.span
                             animate={
@@ -586,20 +543,20 @@ export default function TodayPage() {
                         <div className="flex items-center gap-2 shrink-0">
                           {habit.habit_type === 'hydration' && (
                             <div className="flex items-center gap-1">
-                              <button
+                              <MotionButton
                                 type="button"
                                 onClick={() => void addWater(250)}
-                                className="border border-light-border-ink/30 dark:border-dark-border-ink/40 px-2 py-0.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm tabular-nums hover:bg-light-canvas dark:hover:bg-dark-canvas"
+                                className="border border-light-border-ink/30 dark:border-dark-border-ink/40 min-h-[44px] md:min-h-0 px-2.5 md:px-2 py-1.5 md:py-0.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm tabular-nums hover:bg-light-canvas dark:hover:bg-dark-canvas"
                               >
                                 +250ml
-                              </button>
-                              <button
+                              </MotionButton>
+                              <MotionButton
                                 type="button"
                                 onClick={() => void addWater(500)}
-                                className="border border-light-border-ink/30 dark:border-dark-border-ink/40 px-2 py-0.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm tabular-nums hover:bg-light-canvas dark:hover:bg-dark-canvas"
+                                className="border border-light-border-ink/30 dark:border-dark-border-ink/40 min-h-[44px] md:min-h-0 px-2.5 md:px-2 py-1.5 md:py-0.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm tabular-nums hover:bg-light-canvas dark:hover:bg-dark-canvas"
                               >
                                 +500ml
-                              </button>
+                              </MotionButton>
                             </div>
                           )}
                           <span
@@ -624,9 +581,10 @@ export default function TodayPage() {
                       />
                     </div>
                   )}
-                </div>
+                </motion.div>
               );
             })}
+            </AnimatePresence>
           </div>
 
           {/* Energy Rating & Field Note */}
@@ -637,18 +595,18 @@ export default function TodayPage() {
               </span>
               <div className="flex items-center gap-1.5" role="group" aria-label="Energy Rating 1 to 5">
                 {[1, 2, 3, 4, 5].map((lvl) => (
-                  <button
+                  <MotionButton
                     key={lvl}
                     type="button"
                     onClick={() => void setEnergyRating(lvl)}
-                    className={`editorial-border w-8 h-8 rounded-sm font-mono text-mono-md tabular-nums ${
+                    className={`editorial-border min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 w-11 h-11 md:w-8 md:h-8 rounded-sm font-mono text-mono-md tabular-nums flex items-center justify-center ${
                       snapshot.todayCheckin.energy_rating === lvl
                         ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
                         : 'bg-light-subtle dark:bg-dark-subtle'
                     }`}
                   >
                     {lvl}
-                  </button>
+                  </MotionButton>
                 ))}
               </div>
             </div>

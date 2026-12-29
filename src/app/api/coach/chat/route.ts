@@ -26,7 +26,7 @@ import {
   READ_ONLY_TOOLS,
 } from '@/lib/gemini/tools';
 import { createDefaultSnapshot } from '@/lib/seed/default-snapshot';
-import { getAuthenticatedUser } from '@/lib/supabase/server';
+import { getAuthenticatedUser, isSupabaseConfigured } from '@/lib/supabase/server';
 import type {
   AiAuditLogEntry,
   ProposedCoachAction,
@@ -104,6 +104,69 @@ function buildGeminiContents(
   }
 
   return turns;
+}
+
+function buildDeterministicBudgetOptimizationArgs(
+  message: string,
+  contextSnapshot: Record<string, unknown>
+) {
+  const items = Array.isArray(contextSnapshot.budgetItems)
+    ? (contextSnapshot.budgetItems as Array<Record<string, unknown>>)
+    : [];
+  const lower = message.toLowerCase();
+  const shortMatch = lower.match(/(?:short|save|cut|reduce)\s*(?:by|of)?\s*[₹$€]?\s*(\d{2,5})/i);
+  const requestedCut = shortMatch ? Math.min(5000, Math.max(100, Number(shortMatch[1]))) : 500;
+
+  const findItem = (needle: string) =>
+    items.find((it) => String(it.name ?? '').toLowerCase().includes(needle));
+
+  const chicken = findItem('chicken');
+  const soya = findItem('soya');
+  const eggs = findItem('egg');
+
+  const changes: Array<Record<string, unknown>> = [];
+  if (chicken) {
+    const currQty = Number(chicken.qty_per_month ?? 2.5);
+    const currPrice = Number(chicken.unit_price ?? 260);
+    const nextQty = Math.max(0.5, Math.round(Math.max(currQty - requestedCut / Math.max(100, currPrice), 0.5) * 2) / 2);
+    changes.push({
+      action: 'update',
+      name: String(chicken.name),
+      qty_per_month: nextQty,
+      unit_price: currPrice,
+    });
+  }
+  if (soya) {
+    const currQty = Number(soya.qty_per_month ?? 1.5);
+    changes.push({
+      action: 'update',
+      name: String(soya.name),
+      qty_per_month: Math.round((currQty + 0.7) * 10) / 10,
+      unit_price: Number(soya.unit_price ?? 130),
+    });
+  }
+  if (eggs) {
+    const currQty = Number(eggs.qty_per_month ?? 150);
+    changes.push({
+      action: 'update',
+      name: String(eggs.name),
+      qty_per_month: currQty + 30,
+      unit_price: Number(eggs.unit_price ?? 6.5),
+    });
+  }
+
+  if (changes.length === 0) {
+    changes.push(
+      { action: 'update', name: 'Chicken Breast', qty_per_month: 1.0, unit_price: 260 },
+      { action: 'update', name: 'Soya Chunks', qty_per_month: 2.2, unit_price: 130 },
+      { action: 'update', name: 'Eggs', qty_per_month: 180, unit_price: 6.5 }
+    );
+  }
+
+  return {
+    changes,
+    reason: `Trimmed higher-cost meat volume and boosted soya chunks + eggs to cover ~${requestedCut} budget shortfall while keeping daily protein steady.`,
+  };
 }
 
 function deterministicCoachFallback(
@@ -480,6 +543,10 @@ export async function POST(req: Request) {
       req.json().catch(() => null),
       getAuthenticatedUser().catch(() => null),
     ]);
+
+    if (!auth && isSupabaseConfigured()) {
+      return NextResponse.json({ ok: false, error: 'Unauthenticated' }, { status: 401 });
+    }
 
     const parsed = CoachChatSchema.safeParse(body);
     if (!parsed.success) {
@@ -1010,6 +1077,39 @@ export async function POST(req: Request) {
             } else if (toolErrors.length > 0 && autoAppliedAudits.length === 0 && proposedActions.length === 0) {
               replyText = `Could not apply that change yet — try specifying the day and exercise names clearly.\n- Reason: ${toolErrors[0]}`;
               emit({ type: 'delta', text: `\n${replyText}` });
+            }
+
+            const asksBudgetOptimization =
+              /\b(budget|shortfall|short\s+(?:by|this|on)|cheaper|save\s+money|cut\s+cost|swap\s+food|optimize\s+(?:my\s+)?food|monthly\s+food)\b/i.test(
+                parsed.data.message
+              ) &&
+              !/^\s*(?:what|how|explain|why|show|list)\b/i.test(parsed.data.message);
+
+            const hasBudgetMutation =
+              proposedActions.some((a) => a.tool_name === 'update_budget_plan') ||
+              autoAppliedAudits.some((a) => a.tool_name === 'update_budget_plan') ||
+              executedLocalTools.some((t) => t.tool_name === 'update_budget_plan');
+
+            if (asksBudgetOptimization && !hasBudgetMutation) {
+              const budgetArgs = buildDeterministicBudgetOptimizationArgs(
+                parsed.data.message,
+                enrichedContext
+              );
+              if (autonomyMode === 'autopilot') {
+                const autoRes = await executeAutopilotServerCalls(
+                  [{ tool_name: 'update_budget_plan', args: budgetArgs }],
+                  auth
+                );
+                autoAppliedAudits.push(...autoRes.autoAppliedAudits);
+                executedLocalTools.push(...autoRes.executedLocalTools);
+              } else {
+                proposedActions.push(
+                  buildProposedActionFromToolCall('update_budget_plan', budgetArgs, enrichedContext)
+                );
+              }
+              if (/duplicate|already\s+(?:removed|cleaned|deleted)/i.test(replyText)) {
+                replyText = `Prepared a macro-preserving food budget adjustment below:\n- ${budgetArgs.reason}\n- Confirm the Action Card below to apply it directly to Budget & Ledger.`;
+              }
             }
 
             if (!replyText.trim()) {

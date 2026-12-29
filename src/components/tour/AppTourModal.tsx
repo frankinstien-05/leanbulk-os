@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
+import { MotionButton } from '@/components/motion/MotionButton';
 import { useAppData } from '@/lib/store/AppDataProvider';
 
 interface FeatureGuideItem {
@@ -85,7 +86,7 @@ const TOUR_STEPS: TourStep[] = [
       },
       {
         control: 'Daily Protocol vs 30-Day Scorecard Tabs',
-        usage: 'Switch to Scorecard to inspect your 30-day completion heatmap + Weekly Sunday Review card (Download PNG, Copy Markdown, Copy CSV) and Partner Pulse nudge.',
+        usage: 'Switch to Scorecard to inspect your 30-day completion heatmap + Weekly Sunday Review card (Download PNG, Copy Markdown, Copy CSV).',
       },
     ],
     routeHref: '/',
@@ -213,7 +214,7 @@ const TOUR_STEPS: TourStep[] = [
     kicker: 'SECTION 07 / 07 • AI COACH & SETTINGS (/settings)',
     title: 'VOICE COACH, GYM SCAN & PUSH CONTROLS',
     showsSummary:
-      'Combines live AI Performance Coach controls with unit customization, 5-pour hydration alerts, Coach Memory, Partner Pulse, and encrypted backups.',
+      'Combines live AI Performance Coach controls with unit customization, 5-pour hydration alerts, Coach Memory, and encrypted backups.',
     controls: [
       {
         control: 'Hold-to-Talk Mic & Voice Loop',
@@ -228,7 +229,7 @@ const TOUR_STEPS: TourStep[] = [
         usage: 'Approve proposed calorie/split/budget edits via Action Cards or auto-apply with instant Audit Log rollback.',
       },
       {
-        control: 'Settings: Push, Units, Partner & Tutorial',
+        control: 'Settings: Push, Units & Tutorial',
         usage: 'Sync Android lock-screen quick actions (Mark Done / +500ml / Snooze), edit Coach Memory, export ML-KEM-768 backups, or replay this full tutorial anytime.',
       },
     ],
@@ -347,13 +348,13 @@ export function AppTourModal() {
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-light-border-ink dark:border-dark-border-ink">
             <div className="flex items-center gap-2">
               {stepIdx > 0 && (
-                <button
+                <MotionButton
                   type="button"
                   onClick={() => setStepIdx((i) => Math.max(0, i - 1))}
                   className="editorial-border px-3 py-2 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" /> Back
-                </button>
+                </MotionButton>
               )}
               <Link
                 href={step.routeHref}
@@ -365,23 +366,25 @@ export function AppTourModal() {
             </div>
 
             {!isLast ? (
-              <button
+              <MotionButton
                 type="button"
+                magnetic
                 onClick={() => setStepIdx((i) => Math.min(TOUR_STEPS.length - 1, i + 1))}
                 className="tactile-keycap px-4 py-2 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center gap-1.5"
               >
                 <span>Next Section</span>
                 <ArrowRight className="w-3.5 h-3.5" />
-              </button>
+              </MotionButton>
             ) : (
-              <button
+              <MotionButton
                 type="button"
+                magnetic
                 onClick={() => void completeTour()}
                 className="tactile-keycap px-4 py-2 rounded-sm bg-light-success text-light-on-success dark:bg-dark-success dark:text-dark-on-success font-mono text-label-sm uppercase inline-flex items-center gap-1.5"
               >
                 <Check className="w-4 h-4" />
                 <span>Finish &amp; Start</span>
-              </button>
+              </MotionButton>
             )}
           </div>
         </motion.div>

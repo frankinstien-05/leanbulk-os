@@ -1,10 +1,16 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import { Check, Plus, Trash2, TrendingUp } from 'lucide-react';
+import { Check, Plus, Trash2, TrendingUp, X } from 'lucide-react';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { AppShell } from '@/components/swiss/AppShell';
+import { ExpandableSection } from '@/components/motion/ExpandableSection';
+import { MorphIcon } from '@/components/motion/MorphIcon';
+import { MotionButton } from '@/components/motion/MotionButton';
+import { SlidingTabButton, SlidingTabList } from '@/components/motion/SlidingTabs';
 import { ExtraFoodLogger } from '@/components/food/ExtraFoodLogger';
 import { computeAdaptiveTdeeAndRollingFuel } from '@/lib/intelligence';
+import { SWISS_SPRING_LAYOUT } from '@/lib/motion-tokens';
 import { useAppData } from '@/lib/store/AppDataProvider';
 
 export default function FuelPage() {
@@ -16,6 +22,7 @@ export default function FuelPage() {
     deleteExtraFoodLog,
   } = useAppData();
 
+  const prefersReduced = useReducedMotion();
   const [activeTab, setActiveTab] = useState<'extra' | 'timeline'>('extra');
   const [addingBlock, setAddingBlock] = useState(false);
   const [blockTime, setBlockTime] = useState('15:30');
@@ -73,10 +80,10 @@ export default function FuelPage() {
     if (!blockTitle.trim()) return;
     await addMealBlock({
       block_time: `${blockTime}:00`,
-      title: blockTitle.trim(),
-      description: blockDesc.trim() || 'Custom fuel block',
-      estimated_kcal: blockKcal,
-      estimated_protein_g: blockProtein,
+      title: blockTitle.trim().slice(0, 120),
+      description: blockDesc.trim().slice(0, 300) || 'Custom fuel block',
+      estimated_kcal: Math.min(5000, Math.max(0, Math.round(Number(blockKcal) || 0))),
+      estimated_protein_g: Math.min(400, Math.max(0, Math.round((Number(blockProtein) || 0) * 10) / 10)),
       source_tag: 'CUSTOM',
     });
     setBlockTitle('');
@@ -206,38 +213,36 @@ export default function FuelPage() {
       </section>
 
       {/* Segmented View Switcher: Extra Food AI vs 9-5 Meal Timeline */}
-      <div
-        role="tablist"
+      <SlidingTabList
+        id="fuel-view-tabs"
         aria-label="Fuel View Switcher"
         className="editorial-border rounded-sm bg-light-subtle dark:bg-dark-subtle p-1 grid grid-cols-2 sm:inline-grid sm:self-start gap-1"
       >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'extra'}
+        <SlidingTabButton
+          active={activeTab === 'extra'}
+          layoutId="fuel-view-tab"
           onClick={() => setActiveTab('extra')}
-          className={`px-4 py-2 rounded-sm font-mono text-label-sm uppercase transition-colors ${
+          className={`min-h-[44px] md:min-h-0 px-3 sm:px-4 py-2 rounded-sm font-mono text-label-sm uppercase transition-colors ${
             activeTab === 'extra'
-              ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+              ? 'text-light-on-primary dark:text-dark-on-primary'
               : 'text-light-muted dark:text-dark-muted hover:text-light-on-surface dark:hover:text-dark-on-surface'
           }`}
         >
           Extra Food AI ({snapshot.extraFoodLogs.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'timeline'}
+        </SlidingTabButton>
+        <SlidingTabButton
+          active={activeTab === 'timeline'}
+          layoutId="fuel-view-tab"
           onClick={() => setActiveTab('timeline')}
-          className={`px-4 py-2 rounded-sm font-mono text-label-sm uppercase transition-colors ${
+          className={`min-h-[44px] md:min-h-0 px-3 sm:px-4 py-2 rounded-sm font-mono text-label-sm uppercase transition-colors ${
             activeTab === 'timeline'
-              ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+              ? 'text-light-on-primary dark:text-dark-on-primary'
               : 'text-light-muted dark:text-dark-muted hover:text-light-on-surface dark:hover:text-dark-on-surface'
           }`}
         >
           9–5 Meal Timeline ({completedBlocks.size}/{snapshot.mealBlocks.length})
-        </button>
-      </div>
+        </SlidingTabButton>
+      </SlidingTabList>
 
       {activeTab === 'extra' ? (
         <div className="flex flex-col gap-5">
@@ -265,9 +270,15 @@ export default function FuelPage() {
               </p>
             ) : (
               <div className="divide-y divide-light-border-ink/15 dark:divide-dark-border-ink/25">
+                <AnimatePresence initial={false}>
                 {snapshot.extraFoodLogs.map((log) => (
-                  <div
+                  <motion.div
                     key={log.id}
+                    layout
+                    initial={prefersReduced ? false : { opacity: 0, y: -6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={prefersReduced ? { opacity: 0 } : { opacity: 0, x: -16 }}
+                    transition={prefersReduced ? { duration: 0 } : SWISS_SPRING_LAYOUT}
                     className="py-3.5 px-1 flex items-center justify-between gap-3"
                   >
                     <div className="flex flex-col min-w-0">
@@ -280,16 +291,18 @@ export default function FuelPage() {
                         {log.total_fat_g}g F • [{log.input_mode.toUpperCase()}]
                       </span>
                     </div>
-                    <button
+                    <MotionButton
                       type="button"
                       onClick={() => void deleteExtraFoodLog(log.id)}
+                      tooltip="Delete extra food log"
                       aria-label="Delete extra food log"
-                      className="text-light-danger dark:text-dark-danger p-1.5 shrink-0"
+                      className="text-light-danger dark:text-dark-danger min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 p-2 md:p-1.5 shrink-0 flex items-center justify-center rounded-sm"
                     >
                       <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
+                    </MotionButton>
+                  </motion.div>
                 ))}
+                </AnimatePresence>
               </div>
             )}
           </section>
@@ -317,17 +330,23 @@ export default function FuelPage() {
               >
                 SAT: +1 BANANA &amp; 20G PEANUTS
               </span>
-              <button
+              <MotionButton
                 type="button"
                 onClick={() => setAddingBlock((v) => !v)}
-                className="editorial-border px-2.5 py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1"
+                className="editorial-border min-h-[44px] md:min-h-0 px-3 md:px-2.5 py-2 md:py-1 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1"
               >
-                <Plus className="w-3.5 h-3.5" /> Block
-              </button>
+                <MorphIcon
+                  active={addingBlock}
+                  inactiveIcon={<Plus className="w-3.5 h-3.5" />}
+                  activeIcon={<X className="w-3.5 h-3.5" />}
+                  className="w-3.5 h-3.5"
+                />
+                <span>Block</span>
+              </MotionButton>
             </div>
           </div>
 
-          {addingBlock && (
+          <ExpandableSection open={addingBlock}>
             <form
               onSubmit={handleAddMealBlock}
               className="border-y border-light-border-ink/20 dark:border-dark-border-ink/30 py-3 grid grid-cols-2 gap-2"
@@ -336,55 +355,71 @@ export default function FuelPage() {
                 type="time"
                 value={blockTime}
                 onChange={(e) => setBlockTime(e.target.value)}
-                className="editorial-border px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md"
+                className="editorial-border min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md"
               />
               <input
                 type="text"
                 required
+                maxLength={120}
                 placeholder="Meal block title"
                 value={blockTitle}
                 onChange={(e) => setBlockTitle(e.target.value)}
-                className="editorial-border px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-body text-body-md"
+                className="editorial-border min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-body text-body-md"
               />
               <input
                 type="text"
+                maxLength={300}
                 placeholder="Foods / description"
                 value={blockDesc}
                 onChange={(e) => setBlockDesc(e.target.value)}
-                className="col-span-2 editorial-border px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-body text-body-md"
+                className="col-span-2 editorial-border min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-body text-body-md"
               />
               <input
                 type="number"
+                min={0}
+                max={5000}
                 value={blockKcal}
-                onChange={(e) => setBlockKcal(Number(e.target.value) || 0)}
+                onChange={(e) =>
+                  setBlockKcal(Math.min(5000, Math.max(0, Math.round(Number(e.target.value) || 0))))
+                }
                 placeholder="kcal"
-                className="editorial-border px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md"
+                className="editorial-border min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md"
               />
               <input
                 type="number"
+                min={0}
+                max={400}
                 value={blockProtein}
-                onChange={(e) => setBlockProtein(Number(e.target.value) || 0)}
+                onChange={(e) =>
+                  setBlockProtein(Math.min(400, Math.max(0, Math.round(Number(e.target.value) || 0))))
+                }
                 placeholder="protein (g)"
-                className="editorial-border px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md"
+                className="editorial-border min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-sm bg-light-canvas dark:bg-dark-canvas font-mono text-mono-md"
               />
-              <button
+              <MotionButton
                 type="submit"
-                className="col-span-2 tactile-keycap py-2 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase"
+                magnetic
+                outerClassName="col-span-2 w-full"
+                className="tactile-keycap w-full min-h-[44px] md:min-h-0 py-2 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center justify-center"
               >
                 Add Meal Block
-              </button>
+              </MotionButton>
             </form>
-          )}
+          </ExpandableSection>
 
           <div className="divide-y divide-light-border-ink/15 dark:divide-dark-border-ink/25">
-            {snapshot.mealBlocks.map((block) => {
+            {[...snapshot.mealBlocks]
+              .sort((a, b) => a.block_time.localeCompare(b.block_time))
+              .map((block) => {
               const done = completedBlocks.has(block.id);
               return (
-                <button
+                <motion.button
                   key={block.id}
+                  layout
+                  transition={prefersReduced ? { duration: 0 } : SWISS_SPRING_LAYOUT}
                   type="button"
                   onClick={() => void toggleMealBlock(block.id)}
-                  className={`w-full py-3.5 px-2 -mx-2 rounded-sm flex items-center justify-between gap-3 text-left transition-colors ${
+                  className={`w-full min-h-[44px] md:min-h-0 py-3.5 px-2 -mx-2 rounded-sm flex items-center justify-between gap-3 text-left transition-colors ${
                     done
                       ? 'bg-light-subtle/45 dark:bg-dark-subtle/45'
                       : 'hover:bg-light-subtle/25 dark:hover:bg-dark-subtle/25'
@@ -413,7 +448,7 @@ export default function FuelPage() {
                   >
                     {done && <Check className="w-4 h-4 stroke-[3]" />}
                   </span>
-                </button>
+                </motion.button>
               );
             })}
           </div>

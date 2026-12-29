@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
+import { MotionButton } from '@/components/motion/MotionButton';
 import { flushMutationQueue, getQueuedCount } from '@/lib/offline-queue';
 
 interface OfflineSyncPillProps {
@@ -95,28 +96,28 @@ export function OfflineSyncPill({
 
   if (isOnline && effectiveCount > 0) {
     return (
-      <button
+      <MotionButton
         type="button"
         onClick={() => void handleSyncNow()}
         disabled={syncing}
         data-testid="offline-sync-pill"
         title={`${effectiveCount} offline change(s) pending — tap to flush now`}
-        className="tactile-keycap h-8 sm:h-9 px-2 sm:px-2.5 rounded-sm bg-light-subtle dark:bg-dark-subtle text-light-on-surface dark:text-dark-on-surface font-mono text-label-sm uppercase inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+        className="tactile-keycap min-h-[44px] md:min-h-0 h-11 md:h-9 px-2.5 rounded-sm bg-light-subtle dark:bg-dark-subtle text-light-on-surface dark:text-dark-on-surface font-mono text-label-sm uppercase inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
       >
         <span className="inline-block w-2 h-2 rounded-full bg-light-warn dark:bg-dark-warn shrink-0" />
         <RefreshCw className={`w-3 h-3 shrink-0 ${syncing ? 'animate-spin' : ''}`} />
         <span>{syncing ? 'Syncing' : `Sync Now (${effectiveCount})`}</span>
-      </button>
+      </MotionButton>
     );
   }
 
   return (
-    <button
+    <MotionButton
       type="button"
       onClick={() => void handleSyncNow()}
       disabled={syncing || !isOnline}
       data-testid="offline-sync-pill"
-      className="tactile-keycap h-8 sm:h-9 inline-flex items-center gap-1.5 px-2 sm:px-2.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase text-light-on-surface dark:text-dark-on-surface whitespace-nowrap disabled:opacity-60"
+      className="tactile-keycap min-h-[44px] md:min-h-0 h-11 md:h-9 inline-flex items-center gap-1.5 px-2.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase text-light-on-surface dark:text-dark-on-surface whitespace-nowrap disabled:opacity-60"
       title={
         !isOnline
           ? 'Offline gym-floor queue active'
@@ -142,6 +143,6 @@ export function OfflineSyncPill({
               ? 'SYNCED ✓'
               : 'SYNCED'}
       </span>
-    </button>
+    </MotionButton>
   );
 }

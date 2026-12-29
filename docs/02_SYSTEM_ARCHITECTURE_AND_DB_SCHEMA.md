@@ -422,21 +422,20 @@ All endpoints validate payloads with **Zod**, enforce authenticated session via 
 
 | Endpoint / Action | Method | Purpose & Key Logic |
 | :--- | :--- | :--- |
-| `/api/bootstrap` | `GET` | Hydrates full user-scoped snapshot (`preferences`, `biometrics`, `habits`, `workoutDays`, `workoutExercises` + `quality`, `warmup_blocks`, `cooldown_blocks`, `recentWorkoutSets` joined with `workout_exercises(name)` + `workout_sessions(session_date)`, `progressSnapshots`, `partnerPulse`, `budget`, `gear`, `aiMessages`, `aiAuditLog`). |
+| `/api/bootstrap` | `GET` | Hydrates full user-scoped snapshot (`preferences`, `biometrics`, `habits`, `workoutDays`, `workoutExercises`, `mealBlocks` sorted by `block_time` ascending, `recentWorkoutSets`, `progressSnapshots`, `budget`, `gear`, `aiMessages`, `aiAuditLog`) with `inflightSeedByUser` idempotent seed locking. Returns `401` if unauthenticated when Supabase is configured. |
 | `/api/checkin/toggle` | `POST` | Idempotent habit toggle (`client_mutation_id`). Recomputes `total_xp`, `completion_pct`, `day_rank`, and returns `{ leveledUp, newRank, sRankUnlocked }` for UI celebrations. |
 | `/api/workouts/log-set` | `POST` | Supports `log_set` (idempotent `client_mutation_id` upsert by `(user_id, session_id, exercise_id, set_number)`), `unlog_set`, `update_exercise`, `swap_exercise`, `apply_deload`, and `finish_session`. Checks double-progression rep ceilings using `custom_increment_kg ?? default_weight_increment_kg`. |
 | `/api/biometrics` | `GET / POST` | Reads latest & historical stats or clocks new weight/height/age/measurements/`body_fat_pct`. Computes Mifflin-St Jeor BMR/TDEE and syncs active targets. |
 | `/api/plan/regenerate` | `POST` | Deterministic safety-clamped calorie/macro & training plan recalculation on biometric, equipment, or budget shifts. |
-| `/api/food/estimate-text` | `POST` | Accepts `{ query, logDate }`. Calls Gemini (`gemini-flash-lite-latest` / `gemini-3.5-flash-lite`) structured JSON mode to return itemized macros + confidence; does not persist until user confirms. |
+| `/api/food/estimate-text` | `POST` | Accepts `{ query, logDate }`. Calls Gemini (`gemini-flash-lite-latest` / `gemini-3.5-flash-lite`) structured JSON mode to return itemized macros + confidence; requires authenticated session (`401` otherwise). |
 | `/api/food/estimate-image` | `POST` | Accepts `multipart/form-data` (compressed WebP) + optional portion hint. Uploads to private `meal-photos` bucket, runs Gemini Vision, returns itemized macros + `storage_image_path`. |
-| `/api/food/log` | `POST / PATCH / DELETE` | Persists/edits/deletes an `extra_food_logs` record and automatically recalculates today's calorie & protein totals (auto-marking Surplus/Protein habits if crossed). |
-| `/api/coach/chat` | `POST` | Streaming NDJSON + fallback AI Coach turn with live snapshot injection, intake/impossibility gate, `workout-plan-validator.ts` validation + up to 4 server retries, Confirm-First diff proposals, and Autopilot execution. |
+| `/api/food/log` | `POST / PATCH / DELETE` | Supports idempotent UUID `upsert` (`extra_food_logs`) and `action: 'add_meal_block'` (`meal_schedule_blocks`) for lossless Delete+Undo & custom meal block persistence, plus macro recalculation. |
+| `/api/coach/chat` | `POST` | Streaming NDJSON + fallback AI Coach turn with live snapshot injection, intake/impossibility gate, `workout-plan-validator.ts` validation + up to 4 server retries, deterministic budget-swap tool enforcement, Confirm-First diff proposals, and Autopilot execution. |
 | `/api/coach/equipment-plan` | `POST` | Analyzes uploaded gym equipment photos via Gemini Vision (`src/lib/gemini/equipment-vision.ts`) to propose an equipment-aligned workout split. |
 | `/api/coach/tts` | `POST` | Optional server TTS synthesis helper matching the active voice preset. |
 | `/api/coach/actions/[id]/confirm` | `POST` | Validates and executes a Confirm-First proposed tool call (returning HTTP `400` if workout plan validation fails) and writes pre/post snapshot to `ai_action_audit_log`. |
 | `/api/coach/actions/[id]/undo` | `POST` | Atomically restores `before_snapshot` from `ai_action_audit_log` (including `workout_days`, `workout_exercises` `quality`/`rest_seconds`/`is_active`/`sort_order`, budget, biometrics, targets) and sets `reverted_at = now()`. |
 | `/api/ledger` | `POST` | Saves budget settings, food extra line items, and gear checklist toggles. |
-| `/api/partner` | `GET / POST` | Fetches closed 2-user `get_partner_pulse()` adherence status and dispatches 140-char nudges (`send_partner_nudge`). |
 | `/api/settings` | `POST / PATCH` | Persists units, theme (`light`/`dark`/`system`), voice presets, equipment/split preferences, encrypted BYOK Gemini key, and `tour_completed`. |
 | `/api/backup/export` | `GET` | Exports full user-scoped snapshot JSON for client-side `@noble/post-quantum` ML-KEM-768 `.lbos.enc` backup wrapping. |
 | `/api/push/subscribe`, `/api/push/test`, `/api/push/action` | `POST / DELETE` | Manages VAPID subscriptions, test pushes, and notification quick-action callbacks (`+500ml Water`, `Mark Done`, `Snooze`). |
@@ -444,7 +443,7 @@ All endpoints validate payloads with **Zod**, enforce authenticated session via 
 
 ---
 
-## 4. Applied Database Migrations Summary (`supabase/migrations/001`–`012`)
+## 4. Applied Database Migrations Summary (`supabase/migrations/001`–`013`)
 
 - `001_initial_schema.sql`, `002_rls_policies.sql`, `003_storage_and_cron.sql`: Core tables, `allowed_users` trigger, owner RLS, `meal-photos` private bucket, and `pg_cron` reminder/keep-alive schedule.
 - `004_allow_zero_unset_biometrics.sql`: Allows clean zero-initialized starting stats for new profiles (`weight_kg = 0`, `height_cm = 0`, `age_years = 0`).
@@ -454,3 +453,4 @@ All endpoints validate payloads with **Zod**, enforce authenticated session via 
 - `008_push_delivery_and_voice_prefs.sql`, `010_four_voices_and_clean_hydration.sql`, `011_final_four_free_voices.sql`: Push delivery metadata, deduplicated hydration reminder pacing, and final 4 free voice presets (`us_male`, `british_male`, `friday_female`, `calm_female`).
 - `009_pro_suite_features.sql`: Adds `coach_memory`, `smart_adaptive_reminders`, `partner_nudge_enabled`, `progress_snapshots`, and `partner_nudges` + `get_partner_pulse()` / `send_partner_nudge()` RPCs.
 - `012_eight_item_upgrades.sql`: Adds `theme_mode` `'system'` option, rest-timer sound/vibration/notification toggles, `available_equipment`, `reference_workout_split`, `body_fat_pct`, `workout_days.warmup_blocks`/`cooldown_blocks`, and `workout_exercises.quality`.
+- `013_remove_partner_pulse.sql`: Drops the retired `partner_nudges` table, `get_partner_pulse()` / `send_partner_nudge()` RPCs, and `user_preferences.partner_nudge_enabled`.

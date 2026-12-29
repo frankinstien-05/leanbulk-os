@@ -3,7 +3,7 @@
 **LeanBulk OS** is a private, mobile-first installable Progressive Web App (PWA) for daily athletic execution, progressive-overload training, body-recomposition telemetry, macro & monthly budget tracking, and live AI Performance Coaching — built exclusively for **two allowlisted users** on **₹0 / $0 free tiers** with a **Swiss Editorial Performance Lab** design system.
 
 **Live Production Deployment:** `https://leanbulk-os.vercel.app`  
-**Latest Code Release:** Commit `6c1a741` (`fix: persist weekday workout logs, enforce plan editing rules, and progress coaching`)
+**Active Branch / Release:** `fix/qa-failures-and-motion` (latest build verified after commit `6c1a741`)
 
 ---
 
@@ -11,9 +11,8 @@
 
 ### 1. Today — Athlete Command Center (`/`)
 - **Daily Check-In & XP/Rank Engine (`src/lib/scoring.ts`):** Customizable daily habits (`115 XP/day` default across Workout, Surplus, Protein, Eggs+Milk, Pre-Gym Snack, Mobility, Hydration, Sleep), energy rating (`1–5`), daily encrypted notes, and automated Day Ranks (`S-Rank >= 90%`, `A-Rank >= 75%`, `B-Rank >= 50%`, `Reset < 50%`).
-- **Progression Tiers & Celebrations:** `Framer Motion` spring check-offs, floating `+XP` popups, animated SVG completion ring, `S-Rank` rubber-stamp + geometric confetti, full-screen `Level-Up` editorial poster (`Lv 1 Rookie` → `Lv 5 Functional Beast`), mutable Web Audio chimes, and mobile haptics.
+- **Progression Tiers, Motion & Celebrations:** `Framer Motion` spring check-offs, shared motion tokens (`src/lib/motion-tokens.ts`), tactile/magnetic `MotionButton` (`>=44px` mobile touch targets), sliding tabs, animated currency counters, directional route transitions, morphing state icons, floating `+XP` popups, animated SVG completion ring, `S-Rank` rubber-stamp + geometric confetti, full-screen `Level-Up` editorial poster (`Lv 1 Rookie` → `Lv 5 Functional Beast`), Delete + 1-click Undo position-restoring toast (online & offline), mutable Web Audio chimes, and mobile haptics.
 - **30-Day Scorecard Export (`src/components/scorecard/ScorecardExportButton.tsx`):** Downloads a crisp PNG scorecard styled from the currently active theme tokens (Light, Dark, or System).
-- **2-User Partner Pulse:** Closed-group partner adherence status and 140-character nudges via `SECURITY DEFINER` RPCs (`get_partner_pulse`, `send_partner_nudge`).
 
 ### 2. Workout Lab (`/workout`)
 - **Persistent 7-Day Weekday Cycle (`src/lib/workout-logs.ts`, `src/lib/offline-queue.ts`):**
@@ -69,7 +68,7 @@ leanbulk-os/
 │   ├── manifest.webmanifest             # Installable PWA manifest
 │   └── sw.js                            # Service Worker (leanbulk-os-v7) + Web Push actions
 ├── supabase/
-│   ├── migrations/001..012_*.sql        # Schema, RLS, storage/cron, 4-voice & workout upgrades
+│   ├── migrations/001..013_*.sql        # Schema, RLS, storage/cron, 4-voice, workout & cleanup upgrades
 │   ├── seed.sql                         # Baseline athlete seed
 │   └── functions/dispatch-reminders/    # Edge Function for scheduled VAPID notifications
 ├── src/
@@ -123,8 +122,8 @@ leanbulk-os/
    VAPID_PRIVATE_KEY=<vapid-private-key>
    VAPID_SUBJECT=mailto:<owner-email>
    ```
-3. **Apply Supabase database migrations (`001`–`012`) & seed allowlisted users:**
-   Push `supabase/migrations/001` through `012` via `supabase db push` or the Supabase SQL Editor, deploy `supabase/functions/dispatch-reminders`, and seed allowlisted user rows in `public.allowed_users`.
+3. **Apply Supabase database migrations (`001`–`013`) & seed allowlisted users:**
+   Push `supabase/migrations/001` through `013` via `supabase db push` or the Supabase SQL Editor, deploy `supabase/functions/dispatch-reminders`, and seed allowlisted user rows in `public.allowed_users`.
 4. **Run the development server:**
    ```bash
    npm run dev
@@ -137,15 +136,20 @@ leanbulk-os/
 
 ```bash
 npm run typecheck   # tsc --noEmit
-npm test            # vitest run (43 unit & security/PQC tests across 7 files)
-npm run build       # next build (compiles all 29 app & API routes)
-npm run test:e2e    # playwright test (core flows & 8-item upgrade E2E suite)
+npm test            # vitest run (45 unit & security/PQC tests across 8 files)
+npm run build       # next build (compiles all 28 app & API routes)
+npm run test:e2e    # playwright test (13 E2E tests across core-flows, motion, upgrades & qa-fixes)
 ```
 
 ---
 
 ## Recent Release History
 
+- **Branch `fix/qa-failures-and-motion` (QA Fixes, Auth Lockdown & Phases 1–4 Motion Polish)**
+  - Removed Partner Pulse (`/api/partner`, `supabase/migrations/013_remove_partner_pulse.sql`) and locked down all `/api/*` endpoints to return `401` when unauthenticated (`when isSupabaseConfigured()`), plus enforced `30/hr` per-user rate limiting on `/api/coach/tts`.
+  - Fixed duplicate bootstrap seeding via `inflightSeedByUser` lock + `bootstrapInFlightRef` coalescing, non-fatal `HTTP 400` inline validation notices (`UndoToast`) & input clamping, RFC `crypto.randomUUID()` client IDs with UUID `upsert` persistence (`/api/food/log`, `/api/settings`, `/api/ledger`), `add_meal_block` persistence + chronological `block_time` sorting, pre-hydration theme persistence guard, and deterministic Coach budget-swap tool enforcement (`/api/coach/chat`).
+  - Added Phases 1–4 motion & mobile UX (`src/lib/motion-tokens.ts`, `MotionButton.tsx` press/magnetic/tooltips, `SlidingTabs.tsx`, `AnimatedMoney.tsx`, `MorphIcon.tsx`, `PageTransition.tsx` forward/back route slides, `ExpandableSection.tsx`, `UndoToast.tsx` item Delete+Undo position restore online & offline, responsive `360–430px` `>=44px` tap targets, and `1440px` stacked `/ledger` & `2x2` `/` telemetry layouts).
+  - Verified with `tsc --noEmit` (`0` errors), `vitest run` (`8` files / `45` tests), `npm run build` (`28` routes), `playwright test` (`13/13` tests including `tests/e2e/qa-fixes-and-motion.spec.ts`), and live Chromium browser retest.
 - **`6c1a741` (`fix: persist weekday workout logs, enforce plan editing rules, and progress coaching`)**
   - Replaced volatile single-day workout drafts with persistent per-`(date, exerciseId, setNumber)` logging (`src/lib/workout-logs.ts`, `src/lib/offline-queue.ts`), local weekday-cycle rollover (`+7d` resets checkboxes with `Last X` hints), `keepalive` mobile sync on set completion/removal, retired-exercise name joins in `/api/bootstrap`, and deterministic SSR date initialization (`src/lib/store/AppDataProvider.tsx`, `src/lib/seed/default-snapshot.ts`).
   - Enforced server-side workout plan generation/editing rules (`src/lib/workout-plan-validator.ts`), structured retry loop with per-muscle exercise diagnostics (`src/app/api/coach/chat/route.ts`, `src/lib/gemini/tools.ts`), mandatory Confirm-First diff previews (`src/components/coach/CoachDrawer.tsx`), and data-grounded Progress Coaching.
@@ -159,7 +163,7 @@ npm run test:e2e    # playwright test (core flows & 8-item upgrade E2E suite)
 
 - [00_STITCH_FRONTEND_SPEC.md](./docs/00_STITCH_FRONTEND_SPEC.md) — Swiss Editorial design tokens, animations, and 7 core views.
 - [01_PRD.md](./docs/01_PRD.md) — Product requirements, XP/rank formulas, 16-week stall/fast-gain rules, workout/meal/budget baselines.
-- [02_SYSTEM_ARCHITECTURE_AND_DB_SCHEMA.md](./docs/02_SYSTEM_ARCHITECTURE_AND_DB_SCHEMA.md) — Next.js + Supabase schema (`001`–`012`), RLS policies, and Route Handler contracts.
+- [02_SYSTEM_ARCHITECTURE_AND_DB_SCHEMA.md](./docs/02_SYSTEM_ARCHITECTURE_AND_DB_SCHEMA.md) — Next.js + Supabase schema (`001`–`013`), RLS policies, and Route Handler contracts.
 - [03_AI_COACH_AND_VISION_SPEC.md](./docs/03_AI_COACH_AND_VISION_SPEC.md) — Gemini Coach, voice presets, plan validator, Progress Coaching, and Food/Equipment Vision.
 - [04_SECURITY_PQC_AND_FREE_TIER_DEPLOYMENT.md](./docs/04_SECURITY_PQC_AND_FREE_TIER_DEPLOYMENT.md) — PQC TLS / AES-256-GCM / ML-KEM-768 backup security, CSP/HSTS, and Free-Tier deployment checklist.
 - [05_ANTIGRAVITY_EXECUTION_PLAN.md](./docs/05_ANTIGRAVITY_EXECUTION_PLAN.md) — Repository layout, build milestones M1–M7, post-release fixes, and verification gates.

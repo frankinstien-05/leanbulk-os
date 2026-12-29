@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import { Download } from 'lucide-react';
+import { MotionButton } from '@/components/motion/MotionButton';
 import { getLiveThemeTokens, type ThemePalette } from '@/lib/theme-tokens';
 import type { DayRank, Habit } from '@/lib/types';
 
@@ -245,7 +246,7 @@ export function ScorecardExportButton(props: ScorecardExportInput) {
   }
 
   return (
-    <button
+    <MotionButton
       type="button"
       disabled={busy}
       onClick={() => void handleExport()}
@@ -254,6 +255,6 @@ export function ScorecardExportButton(props: ScorecardExportInput) {
     >
       <Download className="w-3.5 h-3.5" />
       {busy ? 'EXPORTING...' : 'EXPORT PNG'}
-    </button>
+    </MotionButton>
   );
 }

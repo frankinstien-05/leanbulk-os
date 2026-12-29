@@ -11,7 +11,6 @@ import type {
   Habit,
   MealScheduleBlock,
   NotificationSchedule,
-  PartnerPulse,
   ProgressSnapshot,
   RecentWorkoutSet,
   UserPreferences,
@@ -50,7 +49,6 @@ export interface AppSnapshot {
   extraFoodLogs: ExtraFoodLog[];
   recentExtraFoodLogs?: ExtraFoodLog[];
   progressSnapshots: ProgressSnapshot[];
-  partnerPulse: PartnerPulse | null;
   budgetSettings: BudgetSettings;
   budgetItems: BudgetItem[];
   gearItems: GearChecklistItem[];
@@ -244,7 +242,6 @@ export function createDefaultSnapshot(userId = 'local-athlete-a', dateOverride?:
       ai_hd_voice_enabled: false,
       coach_memory: '',
       smart_adaptive_reminders: true,
-      partner_nudge_enabled: false,
       rest_timer_sound_enabled: true,
       rest_timer_vibrate_enabled: true,
       rest_timer_notify_enabled: true,
@@ -310,7 +307,6 @@ export function createDefaultSnapshot(userId = 'local-athlete-a', dateOverride?:
     extraFoodLogs: [],
     recentExtraFoodLogs: [],
     progressSnapshots: [],
-    partnerPulse: null,
     budgetSettings: {
       user_id: userId,
       target_monthly_budget: 4500,

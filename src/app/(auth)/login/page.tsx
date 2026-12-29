@@ -3,6 +3,8 @@
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ShieldCheck, KeyRound, Mail, ArrowRight, Lock } from 'lucide-react';
+import { MotionButton } from '@/components/motion/MotionButton';
+import { SlidingTabButton, SlidingTabList } from '@/components/motion/SlidingTabs';
 import { createClient } from '@/lib/supabase/client';
 
 export default function LoginPage() {
@@ -104,30 +106,38 @@ export default function LoginPage() {
           </p>
         </header>
 
-        <div className="editorial-border grid grid-cols-2 rounded-sm bg-light-subtle dark:bg-dark-subtle p-0.5 gap-0.5">
-          <button
-            type="button"
+        <SlidingTabList
+          id="login-mode-tabs"
+          aria-label="Sign in mode"
+          className="editorial-border grid grid-cols-2 rounded-sm bg-light-subtle dark:bg-dark-subtle p-0.5 gap-0.5"
+        >
+          <SlidingTabButton
+            active={mode === 'password'}
+            layoutId="login-mode-tab"
+            highlightClassName="bg-light-on-canvas dark:bg-dark-on-canvas"
             onClick={() => setMode('password')}
             className={`py-1.5 rounded-sm font-mono text-label-sm uppercase transition-colors ${
               mode === 'password'
-                ? 'bg-light-on-canvas text-light-canvas dark:bg-dark-on-canvas dark:text-dark-canvas'
+                ? 'text-light-canvas dark:text-dark-canvas'
                 : 'text-light-muted dark:text-dark-muted'
             }`}
           >
             Password
-          </button>
-          <button
-            type="button"
+          </SlidingTabButton>
+          <SlidingTabButton
+            active={mode === 'magic'}
+            layoutId="login-mode-tab"
+            highlightClassName="bg-light-on-canvas dark:bg-dark-on-canvas"
             onClick={() => setMode('magic')}
             className={`py-1.5 rounded-sm font-mono text-label-sm uppercase transition-colors ${
               mode === 'magic'
-                ? 'bg-light-on-canvas text-light-canvas dark:bg-dark-on-canvas dark:text-dark-canvas'
+                ? 'text-light-canvas dark:text-dark-canvas'
                 : 'text-light-muted dark:text-dark-muted'
             }`}
           >
             Magic Link
-          </button>
-        </div>
+          </SlidingTabButton>
+        </SlidingTabList>
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
           <div className="flex flex-col gap-1.5">
@@ -186,26 +196,28 @@ export default function LoginPage() {
             </div>
           )}
 
-          <button
+          <MotionButton
             type="submit"
+            magnetic
+            outerClassName="w-full"
             disabled={loading}
-            className="tactile-keycap w-full py-2.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-headline text-headline-md-mobile uppercase flex items-center justify-center gap-2 disabled:opacity-60"
+            className="tactile-keycap w-full min-h-[44px] py-2.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-headline text-headline-md-mobile uppercase flex items-center justify-center gap-2 disabled:opacity-60"
           >
             <span>{loading ? 'AUTHENTICATING...' : mode === 'magic' ? 'SEND MAGIC LINK' : 'UNLOCK TERMINAL'}</span>
             <ArrowRight className="w-4 h-4" />
-          </button>
+          </MotionButton>
         </form>
 
         <div className="pt-3 border-t border-light-border-ink dark:border-dark-border-ink flex flex-col gap-2">
-          <button
+          <MotionButton
             type="button"
             onClick={handlePasskeySignIn}
             disabled={loading}
-            className="tactile-keycap w-full py-2 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase flex items-center justify-center gap-2"
+            className="tactile-keycap w-full min-h-[44px] py-2.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase flex items-center justify-center gap-2"
           >
             <KeyRound className="w-4 h-4" />
             <span>Sign in with Passkey (WebAuthn)</span>
-          </button>
+          </MotionButton>
           <div className="flex items-center justify-center gap-1.5 font-mono text-label-sm text-light-muted dark:text-dark-muted">
             <ShieldCheck className="w-3.5 h-3.5 text-light-success dark:text-dark-success" />
             <span>PQC TLS 1.3 + AES-256-GCM + STRICT RLS</span>

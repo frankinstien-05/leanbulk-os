@@ -27,7 +27,6 @@ const SettingsSchema = z.discriminatedUnion('type', [
       ai_hd_voice_enabled: z.boolean().optional(),
       coach_memory: z.string().max(4000).optional(),
       smart_adaptive_reminders: z.boolean().optional(),
-      partner_nudge_enabled: z.boolean().optional(),
       rest_timer_sound_enabled: z.boolean().optional(),
       rest_timer_vibrate_enabled: z.boolean().optional(),
       rest_timer_notify_enabled: z.boolean().optional(),
@@ -47,8 +46,15 @@ const SettingsSchema = z.discriminatedUnion('type', [
     type: z.literal('habit_upsert'),
     habit: z.object({
       id: z.string().uuid().optional(),
+      slug: z.string().min(1).max(120).optional(),
       title: z.string().min(1).max(120),
       xp_value: z.number().int().min(1).max(100),
+      habit_type: z
+        .enum(['boolean', 'numeric', 'workout_auto', 'calorie_auto', 'protein_auto'])
+        .optional(),
+      target_numeric: z.number().nullable().optional(),
+      sort_order: z.number().int().min(0).max(500).optional(),
+      is_active: z.boolean().optional(),
     }),
   }),
   z.object({
@@ -105,20 +111,49 @@ export async function POST(req: Request) {
           updated_at: new Date().toISOString(),
         });
     } else if (data.type === 'habit_upsert') {
+      const slug =
+        data.habit.slug ||
+        `${data.habit.title.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${Date.now()}`;
       if (data.habit.id) {
-        await supabase
+        const { data: updatedRows, error: updErr } = await supabase
           .from('habits')
-          .update({ title: data.habit.title, xp_value: data.habit.xp_value })
+          .update({
+            title: data.habit.title,
+            xp_value: data.habit.xp_value,
+            ...(data.habit.sort_order !== undefined ? { sort_order: data.habit.sort_order } : {}),
+            ...(data.habit.is_active !== undefined ? { is_active: data.habit.is_active } : {}),
+          })
           .eq('id', data.habit.id)
-          .eq('user_id', user.id);
+          .eq('user_id', user.id)
+          .select('id');
+        if (updErr) throw updErr;
+        if (!updatedRows || updatedRows.length === 0) {
+          const { error: upsErr } = await supabase.from('habits').upsert(
+            {
+              id: data.habit.id,
+              user_id: user.id,
+              slug,
+              title: data.habit.title,
+              xp_value: data.habit.xp_value,
+              habit_type: data.habit.habit_type ?? 'boolean',
+              target_numeric: data.habit.target_numeric ?? null,
+              sort_order: data.habit.sort_order ?? 99,
+              is_active: data.habit.is_active ?? true,
+            },
+            { onConflict: 'id' }
+          );
+          if (upsErr) throw upsErr;
+        }
       } else {
-        const slug = `${data.habit.title.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${Date.now()}`;
         await supabase.from('habits').insert({
           user_id: user.id,
           slug,
           title: data.habit.title,
           xp_value: data.habit.xp_value,
-          habit_type: 'boolean',
+          habit_type: data.habit.habit_type ?? 'boolean',
+          target_numeric: data.habit.target_numeric ?? null,
+          sort_order: data.habit.sort_order ?? 99,
+          is_active: data.habit.is_active ?? true,
         });
       }
     } else if (data.type === 'habit_delete') {

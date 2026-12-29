@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from 'react';
 import { CalendarCheck, Check, Copy, Download, FileSpreadsheet } from 'lucide-react';
+import { MotionButton } from '@/components/motion/MotionButton';
 import { buildWeeklySundayReview } from '@/lib/intelligence';
 import { getLiveThemeTokens, type ThemePalette } from '@/lib/theme-tokens';
 import { useAppData } from '@/lib/store/AppDataProvider';
@@ -307,33 +308,34 @@ export function WeeklyReviewCard({ compact = false }: WeeklyReviewCardProps) {
 
       {/* Export Controls */}
       <div className="flex flex-wrap items-center gap-2 pt-1">
-        <button
+        <MotionButton
           type="button"
+          magnetic
           onClick={handleDownloadPng}
           disabled={exportingPng}
           className="tactile-keycap px-3 py-1.5 rounded-sm bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary font-mono text-label-sm uppercase inline-flex items-center gap-1.5 disabled:opacity-50"
         >
           <Download className="w-3.5 h-3.5" />
           {exportingPng ? 'RENDERING...' : 'Download PNG Card'}
-        </button>
+        </MotionButton>
 
-        <button
+        <MotionButton
           type="button"
           onClick={() => void handleCopy('md')}
           className="editorial-border px-2.5 py-1.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1.5 hover:bg-light-canvas dark:hover:bg-dark-canvas"
         >
           {copiedMode === 'md' ? <Check className="w-3.5 h-3.5 text-light-success dark:text-dark-success" /> : <Copy className="w-3.5 h-3.5" />}
           {copiedMode === 'md' ? 'Copied MD' : 'Copy Markdown'}
-        </button>
+        </MotionButton>
 
-        <button
+        <MotionButton
           type="button"
           onClick={() => void handleCopy('csv')}
           className="editorial-border px-2.5 py-1.5 rounded-sm bg-light-subtle dark:bg-dark-subtle font-mono text-label-sm uppercase inline-flex items-center gap-1.5 hover:bg-light-canvas dark:hover:bg-dark-canvas"
         >
           {copiedMode === 'csv' ? <Check className="w-3.5 h-3.5 text-light-success dark:text-dark-success" /> : <FileSpreadsheet className="w-3.5 h-3.5" />}
           {copiedMode === 'csv' ? 'Copied CSV' : 'Copy CSV'}
-        </button>
+        </MotionButton>
       </div>
     </section>
   );

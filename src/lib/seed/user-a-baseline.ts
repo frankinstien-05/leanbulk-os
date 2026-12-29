@@ -1,21 +1,38 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { DEFAULT_NOTIFICATION_CADENCE } from '@/lib/seed/default-snapshot';
 
+const inflightSeedByUser = new Map<string, Promise<void>>();
+
 /**
  * Idempotent baseline seeder for User A's exact LeanBulk OS protocol
  * (21yo, 176 cm, 61.0 kg -> 65.0 kg, 8 habits = 115 XP, Mon-Sun split,
  * 6:45 AM - 10:30 PM meals, ₹3,246.50 food extras + ₹1,350 gym fee, gear list).
  */
 export async function seedUserABaseline(supabase: SupabaseClient, userId: string) {
+  const existing = inflightSeedByUser.get(userId);
+  if (existing) {
+    return existing;
+  }
+
+  const run = seedUserABaselineInternal(supabase, userId).finally(() => {
+    if (inflightSeedByUser.get(userId) === run) {
+      inflightSeedByUser.delete(userId);
+    }
+  });
+  inflightSeedByUser.set(userId, run);
+  return run;
+}
+
+async function seedUserABaselineInternal(supabase: SupabaseClient, userId: string) {
   await supabase.from('profiles').upsert(
     {
       id: userId,
       display_name: 'Athlete',
       timezone: 'Asia/Kolkata',
-      onboarding_completed: true,
+      onboarding_completed: false,
       tour_completed: false,
     },
-    { onConflict: 'id' }
+    { onConflict: 'id', ignoreDuplicates: true }
   );
 
   await supabase.from('user_preferences').upsert(
@@ -39,7 +56,6 @@ export async function seedUserABaseline(supabase: SupabaseClient, userId: string
       ai_hd_voice_enabled: false,
       coach_memory: '',
       smart_adaptive_reminders: true,
-      partner_nudge_enabled: false,
     },
     { onConflict: 'user_id' }
   );
@@ -326,4 +342,9 @@ export async function seedUserABaseline(supabase: SupabaseClient, userId: string
       }))
     );
   }
+
+  await supabase
+    .from('profiles')
+    .update({ onboarding_completed: true })
+    .eq('id', userId);
 }

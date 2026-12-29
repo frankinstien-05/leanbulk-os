@@ -51,7 +51,6 @@ leanbulk-os/
 │   │       ├── food/estimate-image/route.ts
 │   │       ├── food/log/route.ts
 │   │       ├── ledger/route.ts
-│   │       ├── partner/route.ts
 │   │       ├── plan/regenerate/route.ts
 │   │       ├── settings/route.ts
 │   │       ├── backup/export/route.ts
@@ -76,9 +75,9 @@ leanbulk-os/
 │       ├── offline-queue.ts       # IndexedDB mutation queue & multi-date workout log persistence
 │       └── gemini/                # client.ts, tools.ts, system-prompt.ts, food-vision.ts, equipment-vision.ts, voice-presets.ts
 ├── tests/
-│   ├── unit/                      # Vitest: scoring, intelligence, voice-presets, workout-logs, workout-plan-validator, upgrades
-│   ├── security/rls.test.ts       # Cross-user isolation & ML-KEM-768 PQC backup verification
-│   └── e2e/                       # Playwright: core-flows.spec.ts & upgrades-8-items.spec.ts
+│   ├── unit/                      # Vitest: scoring, intelligence, voice-presets, workout-logs, workout-plan-validator, motion-phase1, upgrades
+│   ├── security/rls.test.ts       # Cross-user isolation, 401 auth gate, Partner Pulse exclusion & ML-KEM-768 PQC backup verification
+│   └── e2e/                       # Playwright: core-flows, motion-phase1, upgrades-8-items, qa-fixes-and-motion specs
 ├── next.config.ts                 # Strict CSP, HSTS, security headers & optimizePackageImports
 └── package.json
 ```
@@ -149,4 +148,5 @@ Before marking the build complete, Antigravity must verify and pass every check 
 
 - **Weekday Workout Log Persistence & Rollover (`src/lib/workout-logs.ts`, `src/lib/offline-queue.ts`, `src/app/(dashboard)/workout/page.tsx`):** Replaced single-day drafts with multi-date local + IndexedDB + Supabase persistence keyed by `(date, exerciseId, setNumber)`, `keepalive: true` on set toggles, retired-exercise name joins in `/api/bootstrap`, and local calendar `+7d` rollover resetting checkboxes while retaining previous-week `Last X` hints.
 - **Structural Workout Plan Validation & Progress Coaching (`src/lib/workout-plan-validator.ts`, `src/app/api/coach/chat/route.ts`, `src/lib/gemini/tools.ts`, `src/components/coach/CoachDrawer.tsx`):** Added intake/impossibility gating, weekly muscle volume (`10–16` sets over `2+` sessions, `<=10`/session), `5–8` non-duplicate exercises/day, targeted `patch_split` preservation, up to 4 server retries with diagnostic exercise mappings, mandatory Confirm-First approval diff + Undo, and data-grounded Progress Coaching.
-- **Verified Post-Release Gate:** `tsc --noEmit` (`0` errors), `vitest run` (`7` files / `43` tests passing), `npm run build` (`29` routes), `playwright test` (`tests/e2e/` `8/8` passing), plus mobile offline + weekday rollover UI verification (`17/17` weekday/rollover/progress, `3/3` mobile 390px + offline queue/bootstrap hydration, `26/27` live-Gemini plan matrix with `1` upstream HTTP `503` retry recovery test).
+- **Verified Post-Release Gate (`fix/qa-failures-and-motion`):** `tsc --noEmit` (`0` errors), `vitest run` (`8` files / `45` tests passing), `npm run build` (`28` routes), `playwright test` (`13/13` passing across `core-flows`, `motion-phase1`, `upgrades-8-items`, and `qa-fixes-and-motion`), plus live Chromium QA retest verification across all desktop (`1440px`) and mobile (`360/390/430px`) flows.
+- **Prior Release (`6c1a741`):** Multi-date workout persistence, structural workout plan validation (`26/27` live Gemini matrix), and progress coaching verified.

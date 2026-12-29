@@ -10,7 +10,7 @@ import {
   FoodAnalysisError,
   getCachedFoodTextEstimate,
 } from '@/lib/gemini/food-vision';
-import { getAuthenticatedUser } from '@/lib/supabase/server';
+import { getAuthenticatedUser, isSupabaseConfigured } from '@/lib/supabase/server';
 
 const TextEstimateSchema = z.object({
   query: z
@@ -25,6 +25,11 @@ const TextEstimateSchema = z.object({
 
 export async function POST(req: Request) {
   try {
+    const auth = await getAuthenticatedUser().catch(() => null);
+    if (!auth && isSupabaseConfigured()) {
+      return NextResponse.json({ ok: false, error: 'Unauthenticated' }, { status: 401 });
+    }
+
     const body = await req.json();
     const parsed = TextEstimateSchema.safeParse(body);
     if (!parsed.success) {
@@ -34,7 +39,7 @@ export async function POST(req: Request) {
       );
     }
 
-    // Return deterministic cache hit before slow Supabase Auth / DB lookups (no Gemini quota spent)
+    // Return deterministic cache hit before rate-limit increment or Gemini API call
     if (parsed.data.mode === 'log') {
       const cached = getCachedFoodTextEstimate(parsed.data.query);
       if (cached) {
@@ -42,7 +47,6 @@ export async function POST(req: Request) {
       }
     }
 
-    const auth = await getAuthenticatedUser().catch(() => null);
     let apiKey: string | null;
 
     if (auth) {
